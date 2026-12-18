@@ -1,0 +1,498 @@
+package com.sujian.note;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * NoteStore —— 本地手稿库：filesDir/notes/&lt;id&gt;.json，原子写入（tmp → fsync → rename）。
+ */
+public final class NoteStore {
+    public static final int VERSION = 2;
+    public static final int THUMB_W = 480;
+    public static final int THUMB_H = 278;
+    public static final int MAX_TITLE = 24;
+
+    private final File dir;
+    private int seq = 0;
+
+    public static final class Meta {
+        public String id = "";
+        public String title = "";
+        public long updatedAt;
+        public int count;
+    }
+
+    public static final class NoteData {
+        public String id = "";
+        public String title = "";
+        public long updatedAt;
+        public ArrayList<Ink.Stroke> strokes = new ArrayList<>();
+
+        public String tool = "pen";
+
+        public String penColor = Ink.PEN_COLORS[0];
+        public String penCustom = null;
+        public int penSize = 0;
+        public boolean penTaper = true;
+
+        public String hlColor = Ink.HL_COLORS[0];
+        public String hlCustom = null;
+        public int hlSize = 0;
+
+        public boolean eraserWhole = false;
+        public int eraserSize = 0;
+
+        public boolean powerSave = false;
+        public boolean hudVisible = true;
+
+        public float vs = 0f;
+        public float vtx = 0f;
+        public float vty = 0f;
+        public boolean fitted = false;
+    }
+
+    public NoteStore(Context ctx) {
+        dir = new File(ctx.getFilesDir(), "notes");
+        if (!dir.exists()) dir.mkdirs();
+    }
+
+    // ---------- 基础 ----------
+    private File jsonFile(String id) {
+        return new File(dir, id + ".json");
+    }
+
+    private File thumbFile(String id) {
+        return new File(dir, id + ".thumb.png");
+    }
+
+    private String genId() {
+        String id;
+        do {
+            id = "n" + Long.toString(System.currentTimeMillis(), 36)
+                    + Integer.toString(seq++ % 36, 36)
+                    + Integer.toString((int) (Math.random() * 1296), 36);
+        } while (jsonFile(id).exists());
+        return id;
+    }
+
+    public static String trimTitle(String s) {
+        if (s == null) return "未命名";
+        String t = s.replace('\n', ' ').replace('\r', ' ').trim();
+        if (t.isEmpty()) return "未命名";
+        if (t.length() > MAX_TITLE) t = t.substring(0, MAX_TITLE).trim();
+        return t;
+    }
+
+    public static String formatTime(long ms) {
+        Calendar now = Calendar.getInstance();
+        Calendar t = Calendar.getInstance();
+        t.setTimeInMillis(ms);
+        String hm = new SimpleDateFormat("HH:mm", Locale.US).format(new Date(ms));
+        boolean sameDay = now.get(Calendar.YEAR) == t.get(Calendar.YEAR)
+                && now.get(Calendar.DAY_OF_YEAR) == t.get(Calendar.DAY_OF_YEAR);
+        if (sameDay) return "今天 " + hm;
+        return new SimpleDateFormat("MM-dd", Locale.US).format(new Date(ms)) + " " + hm;
+    }
+
+    // ---------- 创建 / 列表 / 读写 ----------
+    /** 新建空手稿：标题「手稿 N」（N = 已有最大编号 +1），写入空文件。 */
+    public Meta create(float density) {
+        NoteData d = new NoteData();
+        d.id = genId();
+        d.title = nextTitle();
+        d.updatedAt = System.currentTimeMillis();
+        d.vs = density;
+        d.vtx = 120f * density;
+        d.vty = 96f * density;
+        d.fitted = false;
+        write(d);
+        return metaOf(d);
+    }
+
+    private String nextTitle() {
+        int max = 0;
+        for (Meta m : list()) {
+            String t = m.title;
+            if (t != null && t.startsWith("手稿")) {
+                String rest = t.substring(2).trim();
+                try {
+                    int v = Integer.parseInt(rest);
+                    if (v > max) max = v;
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return "手稿 " + (max + 1);
+    }
+
+    public List<Meta> list() {
+        ArrayList<Meta> out = new ArrayList<>();
+        File[] files = dir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String name = f.getName();
+                if (!name.endsWith(".json") || f.length() == 0) continue;
+                String s = readText(f);
+                if (s == null) continue;
+                try {
+                    JSONObject o = new JSONObject(s);
+                    Meta m = new Meta();
+                    m.id = name.substring(0, name.length() - 5);
+                    m.title = trimTitle(o.optString("title", "未命名"));
+                    m.updatedAt = o.optLong("updatedAt", f.lastModified());
+                    JSONArray strokes = o.optJSONArray("strokes");
+                    m.count = strokes == null ? 0 : strokes.length();
+                    out.add(m);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        Collections.sort(out, new Comparator<Meta>() {
+            @Override
+            public int compare(Meta a, Meta b) {
+                return Long.compare(b.updatedAt, a.updatedAt);
+            }
+        });
+        return out;
+    }
+
+    private Meta metaOf(NoteData d) {
+        Meta m = new Meta();
+        m.id = d.id;
+        m.title = d.title;
+        m.updatedAt = d.updatedAt;
+        m.count = d.strokes == null ? 0 : d.strokes.size();
+        return m;
+    }
+
+    public NoteData read(String id) {
+        if (id == null) return null;
+        File f = jsonFile(id);
+        if (!f.exists()) return null;
+        String s = readText(f);
+        if (s == null) return null;
+        try {
+            NoteData d = fromJson(new JSONObject(s));
+            d.id = id;
+            return d;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String readText(File f) {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) bos.write(buf, 0, r);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    // ---------- 序列化 ----------
+    public static JSONObject toJson(NoteData d) throws JSONException {
+        JSONObject o = new JSONObject();
+        o.put("v", VERSION);
+        o.put("title", d.title == null ? "" : d.title);
+        o.put("updatedAt", d.updatedAt);
+        o.put("strokes", Ink.strokesToJson(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes));
+        o.put("tool", d.tool == null ? "pen" : d.tool);
+
+        JSONObject pen = new JSONObject();
+        pen.put("color", d.penColor == null ? Ink.PEN_COLORS[0] : d.penColor);
+        pen.put("custom", d.penCustom == null ? JSONObject.NULL : d.penCustom);
+        pen.put("size", Ink.clampSize(d.penSize));
+        pen.put("taper", d.penTaper);
+        o.put("pen", pen);
+
+        JSONObject hl = new JSONObject();
+        hl.put("color", d.hlColor == null ? Ink.HL_COLORS[0] : d.hlColor);
+        hl.put("custom", d.hlCustom == null ? JSONObject.NULL : d.hlCustom);
+        hl.put("size", Ink.clampSize(d.hlSize));
+        o.put("hl", hl);
+
+        JSONObject er = new JSONObject();
+        er.put("whole", d.eraserWhole);
+        er.put("size", Ink.clampSize(d.eraserSize));
+        o.put("eraser", er);
+
+        o.put("powerSave", d.powerSave);
+        o.put("hudVisible", d.hudVisible);
+
+        JSONObject v = new JSONObject();
+        v.put("vs", Math.round(d.vs * 1000f) / 1000.0);
+        v.put("vtx", Math.round(d.vtx * 100f) / 100.0);
+        v.put("vty", Math.round(d.vty * 100f) / 100.0);
+        v.put("fitted", d.fitted);
+        o.put("view", v);
+        return o;
+    }
+
+    public static NoteData fromJson(JSONObject o) {
+        NoteData d = new NoteData();
+        d.title = trimTitle(o.optString("title", "未命名"));
+        d.updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
+        d.strokes = Ink.strokesFromJson(o.optJSONArray("strokes"));
+        d.tool = o.optString("tool", "pen");
+
+        JSONObject pen = o.optJSONObject("pen");
+        if (pen != null) {
+            d.penColor = pen.optString("color", Ink.PEN_COLORS[0]);
+            String c = pen.isNull("custom") ? null : pen.optString("custom", null);
+            d.penCustom = (c == null || c.isEmpty()) ? null : c;
+            d.penSize = Ink.clampSize(pen.optInt("size", 0));
+            d.penTaper = pen.optBoolean("taper", true);
+        }
+        JSONObject hl = o.optJSONObject("hl");
+        if (hl != null) {
+            d.hlColor = hl.optString("color", Ink.HL_COLORS[0]);
+            String c = hl.isNull("custom") ? null : hl.optString("custom", null);
+            d.hlCustom = (c == null || c.isEmpty()) ? null : c;
+            d.hlSize = Ink.clampSize(hl.optInt("size", 0));
+        }
+        JSONObject er = o.optJSONObject("eraser");
+        if (er != null) {
+            d.eraserWhole = er.optBoolean("whole", false);
+            d.eraserSize = Ink.clampSize(er.optInt("size", 0));
+        }
+        d.powerSave = o.optBoolean("powerSave", false);
+        d.hudVisible = o.optBoolean("hudVisible", true);
+        JSONObject v = o.optJSONObject("view");
+        if (v != null) {
+            d.vs = (float) v.optDouble("vs", 0);
+            d.vtx = (float) v.optDouble("vtx", 0);
+            d.vty = (float) v.optDouble("vty", 0);
+            d.fitted = v.optBoolean("fitted", false);
+        }
+        return d;
+    }
+
+    // ---------- 写入（原子 + 缩略图） ----------
+    public void write(NoteData d) {
+        if (d == null || d.id == null || d.id.isEmpty()) return;
+        File tmp = new File(dir, d.id + ".json.tmp");
+        File dst = jsonFile(d.id);
+        try {
+            String json = toJson(d).toString();
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                fos.write(json.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+                try {
+                    fos.getFD().sync();
+                } catch (Exception ignored) {
+                }
+            } finally {
+                fos.close();
+            }
+            if (dst.exists()) dst.delete();
+            if (!tmp.renameTo(dst)) {
+                copyFile(tmp, dst);
+                tmp.delete();
+            }
+        } catch (Exception ignored) {
+            try {
+                if (tmp.exists()) tmp.delete();
+            } catch (Exception ignored2) {
+            }
+            return;
+        }
+        // 缩略图（失败不影响主文件）
+        try {
+            Bitmap th = Ink.renderThumbnail(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes, THUMB_W, THUMB_H);
+            File ttmp = new File(dir, d.id + ".thumb.tmp");
+            File tdst = thumbFile(d.id);
+            FileOutputStream fos = new FileOutputStream(ttmp);
+            try {
+                th.compress(Bitmap.CompressFormat.PNG, 90, fos);
+                fos.flush();
+            } finally {
+                fos.close();
+                th.recycle();
+            }
+            if (tdst.exists()) tdst.delete();
+            if (!ttmp.renameTo(tdst)) {
+                copyFile(ttmp, tdst);
+                ttmp.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void copyFile(File src, File dst) throws Exception {
+        FileInputStream in = new FileInputStream(src);
+        FileOutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[8192];
+            int r;
+            while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            out.flush();
+        } finally {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+            try {
+                out.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // ---------- 操作 ----------
+    public Meta duplicate(String id) {
+        NoteData d = read(id);
+        if (d == null) return null;
+        NoteData n = new NoteData();
+        n.id = genId();
+        n.title = trimTitle(d.title + " 副本");
+        n.updatedAt = System.currentTimeMillis();
+        n.strokes = new ArrayList<>();
+        for (Ink.Stroke s : d.strokes) n.strokes.add(s.copy());
+        n.tool = d.tool;
+        n.penColor = d.penColor;
+        n.penCustom = d.penCustom;
+        n.penSize = d.penSize;
+        n.penTaper = d.penTaper;
+        n.hlColor = d.hlColor;
+        n.hlCustom = d.hlCustom;
+        n.hlSize = d.hlSize;
+        n.eraserWhole = d.eraserWhole;
+        n.eraserSize = d.eraserSize;
+        n.powerSave = d.powerSave;
+        n.hudVisible = d.hudVisible;
+        n.vs = d.vs;
+        n.vtx = d.vtx;
+        n.vty = d.vty;
+        n.fitted = d.fitted;
+        write(n);
+        return metaOf(n);
+    }
+
+    public Meta rename(String id, String title) {
+        NoteData d = read(id);
+        if (d == null) return null;
+        d.title = trimTitle(title);
+        long keep = d.updatedAt;
+        write(d);
+        d.updatedAt = keep;
+        return metaOf(d);
+    }
+
+    public void delete(String id) {
+        if (id == null) return;
+        String[] extras = {".json", ".json.tmp", ".thumb.png", ".thumb.tmp"};
+        for (String e : extras) {
+            File f = new File(dir, id + e);
+            if (f.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    /** 读取缩略图；不存在时按当前笔迹即时渲染并落盘。 */
+    public Bitmap readThumb(String id) {
+        Bitmap b = null;
+        File tf = thumbFile(id);
+        if (tf.exists() && tf.length() > 0) {
+            try {
+                b = BitmapFactory.decodeFile(tf.getAbsolutePath());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (b != null) return b;
+        NoteData d = read(id);
+        if (d == null) return null;
+        try {
+            b = Ink.renderThumbnail(d.strokes, THUMB_W, THUMB_H);
+            File ttmp = new File(dir, id + ".thumb.tmp");
+            FileOutputStream fos = new FileOutputStream(ttmp);
+            try {
+                b.compress(Bitmap.CompressFormat.PNG, 90, fos);
+                fos.flush();
+            } finally {
+                fos.close();
+            }
+            if (tf.exists()) tf.delete();
+            if (!ttmp.renameTo(tf)) {
+                ttmp.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+        return b;
+    }
+
+    // ---------- 旧版存档迁移 ----------
+    /**
+     * 旧版本地存档（shared preferences "sujian.state"）首次启动自动迁移成第一份手稿文件。
+     */
+    public void migrateLegacy(Context ctx) {
+        try {
+            File[] existing = dir.listFiles();
+            if (existing != null) {
+                for (File f : existing) {
+                    if (f.getName().endsWith(".json") && f.length() > 0) return;
+                }
+            }
+            SharedPreferences sp = ctx.getSharedPreferences("sujian.state", Context.MODE_PRIVATE);
+            Map<String, ?> all = sp.getAll();
+            if (all == null || all.isEmpty()) return;
+            for (Map.Entry<String, ?> e : all.entrySet()) {
+                Object v = e.getValue();
+                if (!(v instanceof String)) continue;
+                String s = (String) v;
+                if (s == null) continue;
+                String t = s.trim();
+                if (!t.startsWith("{")) continue;
+                try {
+                    JSONObject o = new JSONObject(t);
+                    if (!o.has("strokes")) continue;
+                    NoteData d = new NoteData();
+                    d.id = genId();
+                    d.title = trimTitle(o.optString("title", "手稿 1"));
+                    d.updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
+                    d.strokes = Ink.strokesFromJson(o.optJSONArray("strokes"));
+                    write(d);
+                    sp.edit().remove(e.getKey()).apply();
+                    return;
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+}

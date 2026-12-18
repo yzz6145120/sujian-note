@@ -1,0 +1,18 @@
+# 构建产物与签名密钥
+android/build/
+android/out/
+android/keystore/
+*.apk
+
+# 本地工具链（按 tools/README 重新下载，不入库）
+tools/dl/
+tools/bt/
+tools/signer/
+tools/jdk/
+tools/platform/
+
+# 编辑器 / 助手缓存
+.workbuddy/
+.idea/
+*.iml
+.DS_Store
