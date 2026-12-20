@@ -2779,17 +2779,55 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     // ---------- 导出 ----------
     /** 导出当前手稿为 SVG 字符串（矢量轮廓 + 端帽 + 纸色/点阵）；无笔迹返回 null。 */
+    /** 当前画布整页的世界矩形：可见画布视口 ∪ 全部笔迹包围盒（+留白）；都为空返回 null。 */
+    private float[] canvasExportFrameLocked() {
+        float x0 = Float.NaN, y0 = 0f, x1 = 0f, y1 = 0f;
+        if (sw > 0 && sh > 0 && vs > 0f) {
+            x0 = -vtx / vs;
+            y0 = -vty / vs;
+            x1 = (sw - vtx) / vs;
+            y1 = (sh - vty) / vs;
+        }
+        float[] bb = Ink.contentBBox(strokes);
+        if (bb != null) {
+            float bx0 = bb[0] - Ink.EXPORT_PAD;
+            float by0 = bb[1] - Ink.EXPORT_PAD;
+            float bx1 = bb[2] + Ink.EXPORT_PAD;
+            float by1 = bb[3] + Ink.EXPORT_PAD;
+            if (Float.isNaN(x0)) {
+                x0 = bx0;
+                y0 = by0;
+                x1 = bx1;
+                y1 = by1;
+            } else {
+                x0 = Math.min(x0, bx0);
+                y0 = Math.min(y0, by0);
+                x1 = Math.max(x1, bx1);
+                y1 = Math.max(y1, by1);
+            }
+        }
+        if (Float.isNaN(x0)) return null;
+        return new float[]{x0, y0, x1, y1};
+    }
+
+    /** 整页画布 SVG：可见画布整页 ∪ 全部笔迹（不再只导出紧贴笔迹的裁剪框）。 */
     public String renderSvg(String title) {
         synchronized (lock) {
             if (strokes.isEmpty()) return null;
-            return Ink.buildSvg(strokes, title, paperStyle, paperColor);
+            float[] fr = canvasExportFrameLocked();
+            if (fr == null) return null;
+            return Ink.buildSvgFrame(strokes, title, paperStyle, paperColor, fr[0], fr[1], fr[2], fr[3]);
         }
     }
 
-    /** 按笔迹包围盒 + 40 留白裁切，2× 密度渲染，长边 ≤ 3600px。返回 null 表示无笔迹。 */
+    /** 整页画布 PNG：可见画布整页 ∪ 全部笔迹，2× 密度渲染，长边 ≤ 3600px。返回 null 表示无笔迹。 */
     public Bitmap renderExport() {
         synchronized (lock) {
-            return Ink.renderExport(strokes, paperStyle, paperColor, density, powerSave);
+            if (strokes.isEmpty()) return null;
+            float[] fr = canvasExportFrameLocked();
+            if (fr == null) return null;
+            return Ink.renderExportFrame(strokes, paperStyle, paperColor, density, powerSave,
+                    fr[0], fr[1], fr[2], fr[3]);
         }
     }
 

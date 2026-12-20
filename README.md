@@ -17,8 +17,8 @@
 - **历史**：快照式 50 步撤销 / 重做。
 - **手稿库**：`filesDir/notes/<id>.json`（v2 原子写 `.tmp` + sync + rename）、缩略图 PNG、新建 / 重命名 / 复制 / 删除、旧 prefs 数据迁移；支持批量管理（进入选择模式 / 长按卡片进入，多选、全选、批量无损导出、批量 SVG 导出、批量复制、批量删除）。
 - **菜单**：右侧 294dp 玻璃面板整合全部设置与操作；**隐藏界面**沉浸书写（右缘小把手恢复）。
-- **导出**：PNG 按笔迹包围盒 + 40 留白，2× 渲染，长边 ≤3600px，写入 `Pictures/素笺/<标题>-yyyyMMdd-HHmm.png`（MediaStore，无需存储权限）；**SVG 矢量导出**（编辑器菜单 / 卡片菜单 / 批量条「SVG」）按笔迹包围盒 + 40 留白输出 `Download/素笺/<标题>-yyyyMMdd-HHmmss.svg`（`image/svg+xml`，无需存储权限）：每笔为变宽轮廓 path + 两端圆帽，纸色渐变底 + 点阵 / 横格线 pattern（或空白），荧光笔层 `mix-blend-mode:multiply` + `fill-opacity 0.52`（与画布渲染同序同几何，`Ink.halfWidths` 共用，任意放大不失真）；**无损导出/导入**把原始手稿 JSON 原样写入 `Download/素笺/<标题>-yyyyMMdd-HHmmss.json`（标准 JSON，`application/json`），保留全部点列、压感、笔色、粗细、工具、背景与视图设置，可在手稿库「导入」中单选 / 多选重新导入恢复（SAF，无需存储权限；兼容早期导出的 `.sujian` 文件）。
-- **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单提供「分享 PNG 到微信」「分享 SVG 到微信」；导出文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
+- **导出**：PNG 按**整页画布**（当前可见画布整页 ∪ 全部笔迹包围盒+40 留白；手稿库卡片 / 批量场景为以笔迹为中心、至少铺满当前屏幕 dp 尺寸的整页纸张），2× 渲染，长边 ≤3600px，写入 `Pictures/素笺/<标题>-yyyyMMdd-HHmm.png`（MediaStore，无需存储权限）；**SVG 矢量导出**（编辑器菜单 / 卡片菜单 / 批量条「SVG」）按同一整页画布输出 `Download/素笺/<标题>-yyyyMMdd-HHmmss.svg`（`image/svg+xml`，无需存储权限）：每笔为变宽轮廓 path + 两端圆帽，纸色渐变底 + 点阵 / 横格线 pattern（或空白），荧光笔层 `mix-blend-mode:multiply` + `fill-opacity 0.52`（与画布渲染同序同几何，`Ink.halfWidths` 共用，任意放大不失真）；**无损导出/导入**把原始手稿 JSON 原样写入 `Download/素笺/<标题>-yyyyMMdd-HHmmss.json`（标准 JSON，`application/json`），保留全部点列、压感、笔色、粗细、工具、背景与视图设置，可在手稿库「导入」中单选 / 多选重新导入恢复（SAF，无需存储权限；兼容早期导出的 `.sujian` 文件）。
+- **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单提供「分享 PNG 到微信」「分享 SVG 到微信」，分享内容为**整页画布**（含整张纸张背景与全部笔迹，不是截图或笔迹裁剪图）；导出文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
 - **设备适配**：沉浸隐藏系统栏、挖孔全屏、`preferredDisplayModeId` 选最高刷新率（144Hz），省电模式切 60Hz 并关底纹 / 高光；横竖屏均自适应（顶栏标题限宽、工具弹层与右侧面板按屏宽收紧、弹层打开时暂隐 HUD 与选区条防遮挡）。
 - **快捷键**：Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Ctrl+Y；P/H/E/V/S；1/2/4；[ ]；T；0；F；+/-；Esc。
 

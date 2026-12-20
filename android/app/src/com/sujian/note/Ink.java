@@ -580,18 +580,25 @@ public final class Ink {
     }
 
     /**
-     * 按指定纸面样式（点阵 / 横格线 / 空白）与背景色导出 SVG。
+     * 按指定纸面样式（点阵 / 横格线 / 空白）与背景色导出 SVG（按笔迹包围盒 + 留白）。
      */
     public static String buildSvg(ArrayList<Stroke> strokes, String title, int paperStyle, String paperColor) {
         if (strokes == null || strokes.isEmpty()) return null;
-        final int style = clampPaperStyle(paperStyle);
-        final int pbg = paperArgb(paperColor);
         float[] bb = contentBBox(strokes);
         if (bb == null) return null;
-        float x0 = bb[0] - EXPORT_PAD;
-        float y0 = bb[1] - EXPORT_PAD;
-        float x1 = bb[2] + EXPORT_PAD;
-        float y1 = bb[3] + EXPORT_PAD;
+        return buildSvgFrame(strokes, title, paperStyle, paperColor,
+                bb[0] - EXPORT_PAD, bb[1] - EXPORT_PAD, bb[2] + EXPORT_PAD, bb[3] + EXPORT_PAD);
+    }
+
+    /**
+     * 按指定世界矩形导出整页 SVG：x0,y0,x1,y1 为世界坐标（装入点阵/横线的对齐坐标），
+     * viewBox 使 1 单位 = 1 世界单位（可任意缩放不失真）。无笔迹返回 null。
+     */
+    public static String buildSvgFrame(ArrayList<Stroke> strokes, String title, int paperStyle, String paperColor,
+                                       float x0, float y0, float x1, float y1) {
+        if (strokes == null || strokes.isEmpty()) return null;
+        final int style = clampPaperStyle(paperStyle);
+        final int pbg = paperArgb(paperColor);
         float w = Math.max(1f, x1 - x0);
         float h = Math.max(1f, y1 - y0);
         int kx0 = (int) Math.ceil(x0 / DOT_SPACING);
@@ -674,10 +681,18 @@ public final class Ink {
         if (strokes == null || strokes.isEmpty()) return null;
         float[] bb = contentBBox(strokes);
         if (bb == null) return null;
-        float x0 = bb[0] - EXPORT_PAD;
-        float y0 = bb[1] - EXPORT_PAD;
-        float x1 = bb[2] + EXPORT_PAD;
-        float y1 = bb[3] + EXPORT_PAD;
+        return renderExportFrame(strokes, paperStyle, paperColor, density, powerSave,
+                bb[0] - EXPORT_PAD, bb[1] - EXPORT_PAD, bb[2] + EXPORT_PAD, bb[3] + EXPORT_PAD);
+    }
+
+    /**
+     * 按指定世界矩形渲染整页导出位图（x0,y0,x1,y1 为世界坐标）：
+     * 2× density，长边 ≤ EXPORT_MAX_PX，面积 ≤ 16MP；纸面底纹与荧光正片叠底同画布。
+     */
+    public static Bitmap renderExportFrame(ArrayList<Stroke> strokes, int paperStyle, String paperColor,
+                                           float density, boolean powerSave,
+                                           float x0, float y0, float x1, float y1) {
+        if (strokes == null || strokes.isEmpty()) return null;
         float bw = Math.max(1f, x1 - x0);
         float bh = Math.max(1f, y1 - y0);
         float s = 2f * density;
@@ -830,6 +845,26 @@ public final class Ink {
         }
         if (!any) return null;
         return new float[]{minx, miny, maxx, maxy};
+    }
+
+    /**
+     * 生成「整页画布」世界矩形：以全部笔迹包围盒（+EXPORT_PAD）为中心，
+     * 至少铺满 minW × minH（世界单位，通常取屏幕在 100% 缩放下的视口尺寸）。
+     * 用于没有实时视口的场景（手稿库卡片分享 / 批量导出），避免导出成紧贴笔迹的裁剪图。
+     */
+    public static float[] pageFrame(List<Stroke> list, float minW, float minH) {
+        if (list == null || list.isEmpty()) return null;
+        float[] bb = contentBBox(list);
+        if (bb == null) return null;
+        float x0 = bb[0] - EXPORT_PAD;
+        float y0 = bb[1] - EXPORT_PAD;
+        float x1 = bb[2] + EXPORT_PAD;
+        float y1 = bb[3] + EXPORT_PAD;
+        float w = Math.max(Math.max(1f, minW), x1 - x0);
+        float h = Math.max(Math.max(1f, minH), y1 - y0);
+        float cx = (x0 + x1) * 0.5f;
+        float cy = (y0 + y1) * 0.5f;
+        return new float[]{cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f};
     }
 
     /** 一组笔画（或选区）的点中心并集包围盒；空返回 null。 */

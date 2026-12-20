@@ -36,6 +36,7 @@ import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.InputMethodManager;
+import android.util.DisplayMetrics;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -2384,6 +2385,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 背景随每份手稿单独保存；画布、缩略图、PNG 与 SVG 导出均保持一致\n\n"
                 + "【分享到微信】\n"
                 + "· 菜单 ⋯ 或手稿卡片菜单 →「分享 PNG 到微信」/「分享 SVG 到微信」\n"
+                + "· 分享内容为整页画布（当前画布整页 + 全部笔迹，含纸张底纹与背景色），不是截图或笔迹裁剪图\n"
                 + "· 已安装微信时直接进入微信发送界面；未安装时弹出系统分享选择器\n"
                 + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
                 + "【横竖屏】\n"
@@ -3078,28 +3080,28 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 renameCurrent();
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_download, "导出 PNG", "裁切到笔迹范围", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_download, "导出 PNG", "整页画布 · 含背景与全部笔迹", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
                 exportPng();
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_download, "导出 SVG", "矢量格式 · 任意放大不失真 · 可导入设计软件", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_download, "导出 SVG", "整页画布 · 矢量格式 · 任意放大不失真", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
                 exportSvg();
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_share, "分享 PNG 到微信", "裁切到笔迹范围 · 直接发送给微信好友", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_share, "分享 PNG 到微信", "整页画布（非裁剪截图）· 直接发送给微信好友", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
                 shareCurrentPng();
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_share, "分享 SVG 到微信", "矢量 SVG 文件 · 通过微信发送文件", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_share, "分享 SVG 到微信", "整页画布 · 矢量 SVG 文件 · 通过微信发送", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
@@ -3330,6 +3332,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
             toast("没有可导出的手稿");
             return;
         }
+        final float[] minPage = screenPageDp();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -3340,7 +3343,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     NoteStore.NoteData nd = store.read(id);
                     String svg = null;
                     if (nd != null && nd.strokes != null && !nd.strokes.isEmpty()) {
-                        svg = Ink.buildSvg(nd.strokes, nd.title, nd.paperStyle, nd.paperColor);
+                        float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                        if (fr != null) {
+                            svg = Ink.buildSvgFrame(nd.strokes, nd.title, nd.paperStyle, nd.paperColor,
+                                    fr[0], fr[1], fr[2], fr[3]);
+                        }
                     }
                     if (svg != null && writeSvgFile(svg, nd.title).startsWith("已导出")) {
                         if (ok == 0) firstName = nd.title;
@@ -3414,6 +3421,22 @@ public class MainActivity extends Activity implements NoteView.Listener {
     // =====================================================================
     private static String stampForFile() {
         return new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+    }
+
+    /** 当前屏幕在 100% 缩放下的世界尺寸（dp），作为手稿库分享/批量导出的最小整页画布。 */
+    private float[] screenPageDp() {
+        float dens = d > 0f ? d : 1f;
+        float mw = 960f, mh = 640f;
+        try {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            if (dm != null) {
+                if (dm.density > 0f) dens = dm.density;
+                if (dm.widthPixels > 0) mw = dm.widthPixels / dens;
+                if (dm.heightPixels > 0) mh = dm.heightPixels / dens;
+            }
+        } catch (Throwable ignored) {
+        }
+        return new float[]{Math.max(1f, mw), Math.max(1f, mh)};
     }
 
     private void cleanupShareDir(File dir) {
@@ -3572,6 +3595,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     private void shareNotePng(final String id) {
         final float density = d;
+        final float[] minPage = screenPageDp();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -3586,9 +3610,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     return;
                 }
                 Bitmap bmp = null;
-                try {
-                    bmp = Ink.renderExport(nd.strokes, nd.paperStyle, nd.paperColor, density, nd.powerSave);
-                } catch (Throwable ignored) {
+                float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                if (fr != null) {
+                    try {
+                        bmp = Ink.renderExportFrame(nd.strokes, nd.paperStyle, nd.paperColor, density, nd.powerSave,
+                                fr[0], fr[1], fr[2], fr[3]);
+                    } catch (Throwable ignored) {
+                    }
                 }
                 if (bmp == null) {
                     ui.post(new Runnable() {
@@ -3616,6 +3644,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     private void shareNoteSvg(final String id) {
+        final float[] minPage = screenPageDp();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -3629,7 +3658,9 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     });
                     return;
                 }
-                final String svg = Ink.buildSvg(nd.strokes, nd.title, nd.paperStyle, nd.paperColor);
+                float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                final String svg = fr == null ? null : Ink.buildSvgFrame(nd.strokes, nd.title, nd.paperStyle,
+                        nd.paperColor, fr[0], fr[1], fr[2], fr[3]);
                 final File f = writeShareText(svg, safeName(nd.title) + "-" + stampForFile() + ".svg");
                 final String title = nd.title;
                 ui.post(new Runnable() {
