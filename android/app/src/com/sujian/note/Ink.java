@@ -24,11 +24,13 @@ public final class Ink {
     private Ink() {}
 
     // ---------- 预设与常量 ----------
-    public static final String[] PEN_COLORS = {"#1f1e1b", "#c8432b", "#27486b"};
-    public static final String[] HL_COLORS = {"#ffd84d", "#8fe07a", "#ff9dbb"};
+    /** 画笔 5 色：黑 / 红 / 蓝 / 绿 / 黄（另可自定义调色，随笔保存 1 个）。 */
+    public static final String[] PEN_COLORS = {"#1f1e1b", "#c8432b", "#27486b", "#4c8a52", "#d9a521"};
+    /** 荧光笔 5 色：黑 / 红 / 蓝 / 绿 / 黄（荧光亮色系）。 */
+    public static final String[] HL_COLORS = {"#4a463f", "#ff8272", "#57b6ec", "#8fe07a", "#ffd84d"};
+    /** 调色器里的快选基色（与 5 色一致，其余靠滑块/HEX 自调）。 */
     public static final String[] EXT_COLORS = {
-            "#1f1e1b", "#5b544a", "#c8432b", "#e07a3f", "#d9a521", "#4c8a52",
-            "#1e7f78", "#27486b", "#5b4b9a", "#b24a7a", "#8b5e3c", "#2f6fb2"
+            "#1f1e1b", "#c8432b", "#27486b", "#4c8a52", "#d9a521"
     };
 
     public static final float[] PEN_W = {2.2f, 4.4f, 8.8f};     // 画笔基准宽（世界单位）
@@ -287,31 +289,27 @@ public final class Ink {
     /** 颜色中文名（预设与常用扩展色），未知返回大写 HEX。 */
     public static String colorLabel(String hex) {
         String h = normalizeHex(hex);
-        if ("#1f1e1b".equals(h)) return "墨黑";
-        if ("#c8432b".equals(h)) return "朱砂";
-        if ("#27486b".equals(h)) return "黛蓝";
-        if ("#ffd84d".equals(h)) return "明黄";
-        if ("#8fe07a".equals(h)) return "嫩绿";
+        if ("#1f1e1b".equals(h) || "#4a463f".equals(h)) return "黑";
+        if ("#c8432b".equals(h) || "#ff8272".equals(h)) return "红";
+        if ("#27486b".equals(h) || "#57b6ec".equals(h)) return "蓝";
+        if ("#4c8a52".equals(h) || "#8fe07a".equals(h)) return "绿";
+        if ("#d9a521".equals(h) || "#ffd84d".equals(h)) return "黄";
+        // 旧版预设色名（兼容历史手稿）
         if ("#ff9dbb".equals(h)) return "樱粉";
+        if ("#5b544a".equals(h)) return "墨灰";
+        if ("#e07a3f".equals(h)) return "橘红";
+        if ("#1e7f78".equals(h)) return "青";
+        if ("#5b4b9a".equals(h)) return "紫";
+        if ("#b24a7a".equals(h)) return "玫红";
+        if ("#8b5e3c".equals(h)) return "棕";
+        if ("#2f6fb2".equals(h)) return "天蓝";
         return h.toUpperCase(Locale.US);
     }
 
-    /** 某种笔的完整色板：预设在前，扩展色去重后追加（与工具二级菜单的色板顺序一致）。 */
+    /** 某种笔的预设色板（5 色：黑红蓝绿黄）；自定义色单独保存为 custom。 */
     public static String[] palette(boolean pen) {
         String[] presets = pen ? PEN_COLORS : HL_COLORS;
-        ArrayList<String> out = new ArrayList<>();
-        for (String s : presets) out.add(s);
-        for (String s : EXT_COLORS) {
-            boolean dup = false;
-            for (String e : out) {
-                if (e.equalsIgnoreCase(s)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) out.add(s);
-        }
-        return out.toArray(new String[0]);
+        return presets.clone();
     }
 
     /** 同一种笔色板里的「上一个颜色」（循环）；当前色不在色板（自定义色）时回到最后一个预设色。 */

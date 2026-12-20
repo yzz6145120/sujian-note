@@ -87,7 +87,7 @@ public final class ColorPickerDialog {
 
         // 12 色快选
         GridLayout grid = new GridLayout(ctx);
-        grid.setColumnCount(6);
+        grid.setColumnCount(5);
         LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         glp.topMargin = (int) (14 * d);
         grid.setLayoutParams(glp);
@@ -98,8 +98,8 @@ public final class ColorPickerDialog {
             lp.width = (int) (30 * d);
             lp.height = (int) (30 * d);
             lp.setMargins((int) (8 * d), (int) (6 * d), (int) (8 * d), (int) (6 * d));
-            lp.columnSpec = GridLayout.spec(i % 6);
-            lp.rowSpec = GridLayout.spec(i / 6);
+            lp.columnSpec = GridLayout.spec(i % 5);
+            lp.rowSpec = GridLayout.spec(i / 5);
             sw.setLayoutParams(lp);
             sw.setBackground(Ui.oval(Ink.parseColor(hex), 0x33FFFFFF, 1 * d));
             sw.setOnClickListener(new View.OnClickListener() {

@@ -2250,6 +2250,14 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return TOOL_PEN;
     }
 
+    private static boolean inPalette(String[] palette, String hex) {
+        if (hex == null) return false;
+        for (String p : palette) {
+            if (p.equalsIgnoreCase(hex)) return true;
+        }
+        return false;
+    }
+
     /** 载入手稿全部状态。 */
     public void loadNote(NoteStore.NoteData n) {
         synchronized (lock) {
@@ -2260,10 +2268,13 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             tool = toolFromName(n.tool);
             penColor = n.penColor != null ? n.penColor : Ink.PEN_COLORS[0];
             penCustom = n.penCustom;
+            // 旧版多色板里保存的非 5 色预设色，迁移为自定义色，色板里仍可点选
+            if (penCustom == null && !inPalette(Ink.PEN_COLORS, penColor)) penCustom = penColor;
             penSize = Ink.clampSize(n.penSize);
             penTaper = n.penTaper;
             hlColor = n.hlColor != null ? n.hlColor : Ink.HL_COLORS[0];
             hlCustom = n.hlCustom;
+            if (hlCustom == null && !inPalette(Ink.HL_COLORS, hlColor)) hlCustom = hlColor;
             hlSize = Ink.clampSize(n.hlSize);
             eraserWhole = n.eraserWhole;
             eraserSize = Ink.clampSize(n.eraserSize);

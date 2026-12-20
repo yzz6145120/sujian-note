@@ -1286,6 +1286,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     }
                 }));
             }
+            final String pc = nv.getPenCustom();
+            if (pc != null && !pc.isEmpty()) {
+                selBar.addView(miniSwatch(pc, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.recolorSelection(pc, true, false);
+                    }
+                }));
+            }
         }
         if (hasHl) {
             if (hasPen) selBar.addView(selDivider());
@@ -1294,6 +1303,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     @Override
                     public void run() {
                         nv.recolorSelection(hex, false, true);
+                    }
+                }));
+            }
+            final String hc = nv.getHlCustom();
+            if (hc != null && !hc.isEmpty()) {
+                selBar.addView(miniSwatch(hc, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.recolorSelection(hc, false, true);
                     }
                 }));
             }
@@ -1802,42 +1820,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
             final String cur = penTool ? nv.getPenColor() : nv.getHlColor();
-            String[] presets = penTool ? Ink.PEN_COLORS : Ink.HL_COLORS;
-            for (int i = 0; i < presets.length; i++) {
-                final String hex = presets[i];
-                row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 28f, new Runnable() {
-                    @Override
-                    public void run() {
-                        if (penTool) nv.setPenColor(hex, false);
-                        else nv.setHlColor(hex, false);
-                        toolPopupChanged();
-                    }
-                }));
-            }
-            for (int i = 0; i < Ink.EXT_COLORS.length; i++) {
-                final String hex = Ink.EXT_COLORS[i];
-                row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 23f, new Runnable() {
-                    @Override
-                    public void run() {
-                        if (penTool) nv.setPenColor(hex, false);
-                        else nv.setHlColor(hex, false);
-                        toolPopupChanged();
-                    }
-                }));
-            }
-            row.addView(plusSwatch(23f, new Runnable() {
+            addColorPalette(row, penTool, cur, true, 28f, 23f, new ColorApply() {
                 @Override
-                public void run() {
-                    ColorPickerDialog.show(MainActivity.this, cur, new ColorPickerDialog.OnPick() {
-                        @Override
-                        public void onPick(String hex) {
-                            if (penTool) nv.setPenColor(hex, true);
-                            else nv.setHlColor(hex, true);
-                            toolPopupChanged();
-                        }
-                    });
+                public void apply(String hex, boolean custom) {
+                    if (penTool) nv.setPenColor(hex, custom);
+                    else nv.setHlColor(hex, custom);
+                    toolPopupChanged();
                 }
-            }));
+            });
             hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             toolPopupBox.addView(hsv);
 
@@ -2038,39 +2028,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
-        String[] presets = forPen ? Ink.PEN_COLORS : Ink.HL_COLORS;
-        for (int i = 0; i < presets.length; i++) {
-            final String hex = presets[i];
-            row.addView(swatch(hex, false, 23f, new Runnable() {
-                @Override
-                public void run() {
-                    nv.recolorSelection(hex, forPen, !forPen);
-                    toolPopupChanged();
-                }
-            }));
-        }
-        for (int i = 0; i < Ink.EXT_COLORS.length; i++) {
-            final String hex = Ink.EXT_COLORS[i];
-            row.addView(swatch(hex, false, 21f, new Runnable() {
-                @Override
-                public void run() {
-                    nv.recolorSelection(hex, forPen, !forPen);
-                    toolPopupChanged();
-                }
-            }));
-        }
-        row.addView(plusSwatch(21f, new Runnable() {
+        final String cur = forPen ? nv.getPenColor() : nv.getHlColor();
+        addColorPalette(row, forPen, cur, false, 23f, 21f, new ColorApply() {
             @Override
-            public void run() {
-                ColorPickerDialog.show(MainActivity.this, forPen ? nv.getPenColor() : nv.getHlColor(), new ColorPickerDialog.OnPick() {
-                    @Override
-                    public void onPick(String hex) {
-                        nv.recolorSelection(hex, forPen, !forPen);
-                        toolPopupChanged();
-                    }
-                });
+            public void apply(String hex, boolean custom) {
+                nv.recolorSelection(hex, forPen, !forPen);
+                if (custom) {
+                    if (forPen) nv.setPenColor(hex, true);
+                    else nv.setHlColor(hex, true);
+                }
+                toolPopupChanged();
             }
-        }));
+        });
         hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         toolPopupBox.addView(hsv);
     }
@@ -2392,8 +2361,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 顶部中央 4 个工具键：画笔 / 荧光笔 / 橡皮 / 选择\n"
                 + "· 单击未选中的工具键 → 直接切换到该工具（不弹菜单）\n"
                 + "· 再次单击当前已选中的工具键 → 在上方展开二级菜单：\n"
-                + "  画笔 = 颜色(预设+扩展+自定义) / 粗细 / 笔锋开关\n"
-                + "  荧光笔 = 颜色 / 粗细 · 橡皮 = 大小 / 局部·整笔擦除\n"
+                + "  画笔 = 颜色(5 色：黑红蓝绿黄 + 自定义调色) / 粗细 / 笔锋开关\n"
+                + "  荧光笔 = 颜色(5 色 + 自定义调色) / 粗细 · 橡皮 = 大小 / 局部·整笔擦除\n"
                 + "  选择 = 选区操作（复制/删除/改色/回到画笔）\n"
                 + "· 弹层打开时再点同一工具键、点空白处、按返回键或 Esc 关闭；点其他工具键直接切换并收起\n\n"
                 + "【橡皮】\n"
@@ -2588,6 +2557,56 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
         });
         return row;
+    }
+
+    private interface ColorApply {
+        void apply(String hex, boolean custom);
+    }
+
+    /**
+     * 一种笔的色板：5 个预设（黑红蓝绿黄）+ 已保存的自定义色（若有且不与预设重复）+ 调色「＋」。
+     * markCur 为 true 时高亮当前色；apply 回调收到 (颜色, 是否自定义调色)。
+     */
+    private void addColorPalette(LinearLayout row, final boolean pen, String cur, boolean markCur,
+                                 float presetDp, float customDp, final ColorApply apply) {
+        String[] presets = pen ? Ink.PEN_COLORS : Ink.HL_COLORS;
+        for (final String hex : presets) {
+            row.addView(swatch(hex, markCur && hex.equalsIgnoreCase(cur), presetDp, new Runnable() {
+                @Override
+                public void run() {
+                    apply.apply(hex, false);
+                }
+            }));
+        }
+        final String custom = pen ? nv.getPenCustom() : nv.getHlCustom();
+        boolean dup = false;
+        if (custom != null && !custom.isEmpty()) {
+            for (String p : presets) {
+                if (p.equalsIgnoreCase(custom)) {
+                    dup = true;
+                    break;
+                }
+            }
+        }
+        if (custom != null && !custom.isEmpty() && !dup) {
+            row.addView(swatch(custom, markCur && custom.equalsIgnoreCase(cur), customDp, new Runnable() {
+                @Override
+                public void run() {
+                    apply.apply(custom, true);
+                }
+            }));
+        }
+        row.addView(plusSwatch(customDp, new Runnable() {
+            @Override
+            public void run() {
+                ColorPickerDialog.show(MainActivity.this, cur == null ? "#000000" : cur, new ColorPickerDialog.OnPick() {
+                    @Override
+                    public void onPick(String hex) {
+                        apply.apply(hex, true);
+                    }
+                });
+            }
+        }));
     }
 
     private FrameLayout swatch(String hex, boolean selected, float sizeDp, final Runnable onClick) {
@@ -2786,42 +2805,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
             final String cur = penTool ? nv.getPenColor() : nv.getHlColor();
-            String[] presets = penTool ? Ink.PEN_COLORS : Ink.HL_COLORS;
-            for (int i = 0; i < presets.length; i++) {
-                final String hex = presets[i];
-                row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 30f, new Runnable() {
-                    @Override
-                    public void run() {
-                        if (penTool) nv.setPenColor(hex, false);
-                        else nv.setHlColor(hex, false);
-                        rebuildMenu();
-                    }
-                }));
-            }
-            for (int i = 0; i < Ink.EXT_COLORS.length; i++) {
-                final String hex = Ink.EXT_COLORS[i];
-                row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 24f, new Runnable() {
-                    @Override
-                    public void run() {
-                        if (penTool) nv.setPenColor(hex, false);
-                        else nv.setHlColor(hex, false);
-                        rebuildMenu();
-                    }
-                }));
-            }
-            row.addView(plusSwatch(24f, new Runnable() {
+            addColorPalette(row, penTool, cur, true, 30f, 24f, new ColorApply() {
                 @Override
-                public void run() {
-                    ColorPickerDialog.show(MainActivity.this, cur, new ColorPickerDialog.OnPick() {
-                        @Override
-                        public void onPick(String hex) {
-                            if (penTool) nv.setPenColor(hex, true);
-                            else nv.setHlColor(hex, true);
-                            if (menuOpen) rebuildMenu();
-                        }
-                    });
+                public void apply(String hex, boolean custom) {
+                    if (penTool) nv.setPenColor(hex, custom);
+                    else nv.setHlColor(hex, custom);
+                    if (menuOpen) rebuildMenu();
                 }
-            }));
+            });
             hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             menuBox.addView(hsv);
         } else if (tool == TOOL_SELECT && nv.selectedCount() > 0) {
@@ -3186,39 +3177,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
-        String[] presets = forPen ? Ink.PEN_COLORS : Ink.HL_COLORS;
-        for (int i = 0; i < presets.length; i++) {
-            final String hex = presets[i];
-            row.addView(swatch(hex, false, 24f, new Runnable() {
-                @Override
-                public void run() {
-                    nv.recolorSelection(hex, forPen, !forPen);
-                    rebuildMenu();
-                }
-            }));
-        }
-        for (int i = 0; i < Ink.EXT_COLORS.length; i++) {
-            final String hex = Ink.EXT_COLORS[i];
-            row.addView(swatch(hex, false, 22f, new Runnable() {
-                @Override
-                public void run() {
-                    nv.recolorSelection(hex, forPen, !forPen);
-                    rebuildMenu();
-                }
-            }));
-        }
-        row.addView(plusSwatch(22f, new Runnable() {
+        final String cur = forPen ? nv.getPenColor() : nv.getHlColor();
+        addColorPalette(row, forPen, cur, false, 24f, 22f, new ColorApply() {
             @Override
-            public void run() {
-                ColorPickerDialog.show(MainActivity.this, forPen ? nv.getPenColor() : nv.getHlColor(), new ColorPickerDialog.OnPick() {
-                    @Override
-                    public void onPick(String hex) {
-                        nv.recolorSelection(hex, forPen, !forPen);
-                        if (menuOpen) rebuildMenu();
-                    }
-                });
+            public void apply(String hex, boolean custom) {
+                nv.recolorSelection(hex, forPen, !forPen);
+                if (custom) {
+                    if (forPen) nv.setPenColor(hex, true);
+                    else nv.setHlColor(hex, true);
+                }
+                if (menuOpen) rebuildMenu();
             }
-        }));
+        });
         hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         menuBox.addView(hsv);
     }

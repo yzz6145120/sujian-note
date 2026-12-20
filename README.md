@@ -34,7 +34,7 @@ android/
       NoteStore.java         手稿库（list/read/write/delete/create/rename/缩略图/迁移）
       NoteView.java          SurfaceView + 渲染线程 + 相机 + 输入状态机 + 历史 + 保存 + HUD + 导出渲染
       MainActivity.java      窗口/刷新率、手稿库、编辑器外壳、整合菜单、对话框、导出、快捷键
-      ColorPickerDialog.java 自定义取色对话框（RGB SeekBar + HEX 输入 + 12 色快选）
+      ColorPickerDialog.java 自定义取色对话框（RGB SeekBar + HEX 输入 + 5 色快选）
       SparkView.java         HUD 波形小控件
       ShareProvider.java     只读 ContentProvider（cache/share 下的 PNG/SVG 临时分享给微信）
       Ui.java                dp / 圆角 / 玻璃材质 / 字体 / 图标 tint / 压力条
