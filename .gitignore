@@ -22,3 +22,6 @@ shots/
 tools/adb.sh
 tools/shot.sh
 tools/resize_shots.ps1
+
+# 内部设计元数据（不公开）
+*.miora

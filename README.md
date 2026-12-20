@@ -88,7 +88,7 @@ ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自
 ## 数据格式（v2）
 
 `filesDir/notes/<id>.json`：
-`{v:2, id, title, updatedAt, strokes:[{i,t,c,s,tp,p:[x*100,y*100,p*1000,...]}], tool, pen:{color,custom,size,taper}, hl:{color,custom,size}, eraser:{whole,size}, powerSave, hudVisible, view:{vs,vtx,vty,fitted}}`
+`{v:2, id, title, updatedAt, strokes:[{i,t,c,s,tp,p:[x*100,y*100,p*1000,...]}], tool, pen:{color,custom,size,taper}, hl:{color,custom,size}, eraser:{whole,size}, powerSave, hudVisible, paper:{style,color}, view:{vs,vtx,vty,fitted}}`
 缩略图：`filesDir/notes/<id>.png`（480×278，最大放大 2.2）。
 
 ## 关键参数
