@@ -25,3 +25,6 @@ tools/resize_shots.ps1
 
 # 内部设计元数据（不公开）
 *.miora
+
+# 个人主页（独立的 GitHub Pages 仓库 site/）
+/site/
