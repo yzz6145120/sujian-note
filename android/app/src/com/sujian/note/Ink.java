@@ -757,8 +757,9 @@ public final class Ink {
         }
 
         c.save();
-        c.translate(-x0, -y0);
+        // 先缩放再平移（平移量是世界单位）：屏幕坐标 = (世界坐标 - (x0,y0)) * s
         c.scale(s, s);
+        c.translate(-x0, -y0);
         Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         p.setStyle(Paint.Style.FILL);
         // 荧光笔（正片叠底 + 半透明）
