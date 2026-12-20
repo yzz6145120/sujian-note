@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.pdf.PdfDocument;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -76,6 +77,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
             R.drawable.ic_pen, R.drawable.ic_highlighter, R.drawable.ic_eraser, R.drawable.ic_lasso
     };
     private static final String[] TOOL_LABEL = {"画笔", "荧光笔", "橡皮", "选择"};
+
+    // 导出/分享来源
+    private static final int MODE_CURRENT = 0;
+    private static final int MODE_NOTE = 1;
+    private static final int MODE_BATCH = 2;
 
     private float d;
     private NoteStore store;
@@ -668,16 +674,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
         }));
         libBatchBar.addView(selDivider());
-        libBatchBar.addView(selAction(R.drawable.ic_download, "无损导出", new Runnable() {
+        libBatchBar.addView(selAction(R.drawable.ic_download, "导出…", new Runnable() {
             @Override
             public void run() {
                 batchExportSelected();
-            }
-        }));
-        libBatchBar.addView(selAction(R.drawable.ic_download, "SVG", new Runnable() {
-            @Override
-            public void run() {
-                batchExportSvgSelected();
             }
         }));
         libBatchBar.addView(selAction(R.drawable.ic_copy, "复制", new Runnable() {
@@ -741,15 +741,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
             toast("请先选择手稿");
             return;
         }
-        exportNotesLossless(new ArrayList<>(libSel), false);
-    }
-
-    private void batchExportSvgSelected() {
-        if (libSel.isEmpty()) {
-            toast("请先选择手稿");
-            return;
-        }
-        exportNotesSvg(new ArrayList<>(libSel), false);
+        showExportPicker(MODE_BATCH, null, new ArrayList<>(libSel));
     }
 
     private View makeCard(final NoteStore.Meta m, int cardWpx) {
@@ -914,32 +906,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toast(r == null ? "复制失败" : "已复制为「" + r.title + "」");
             }
         }));
-        box.addView(actionRow(R.drawable.ic_download, 0xFFF6F1E6, "无损导出（可导入）", new Runnable() {
+        box.addView(actionRow(R.drawable.ic_download, 0xFFF6F1E6, "导出…", new Runnable() {
             @Override
             public void run() {
                 dl.dismiss();
-                exportNotesLossless(Collections.singletonList(m.id), true);
+                showExportPicker(MODE_NOTE, m.id, null);
             }
         }));
-        box.addView(actionRow(R.drawable.ic_download, 0xFFF6F1E6, "导出 SVG（矢量）", new Runnable() {
+        box.addView(actionRow(R.drawable.ic_share, 0xFFF6F1E6, "分享到微信…", new Runnable() {
             @Override
             public void run() {
                 dl.dismiss();
-                exportNotesSvg(Collections.singletonList(m.id), true);
-            }
-        }));
-        box.addView(actionRow(R.drawable.ic_share, 0xFFF6F1E6, "分享 PNG 到微信", new Runnable() {
-            @Override
-            public void run() {
-                dl.dismiss();
-                shareNotePng(m.id);
-            }
-        }));
-        box.addView(actionRow(R.drawable.ic_share, 0xFFF6F1E6, "分享 SVG 到微信", new Runnable() {
-            @Override
-            public void run() {
-                dl.dismiss();
-                shareNoteSvg(m.id);
+                showSharePicker(m.id);
             }
         }));
         box.addView(actionRow(R.drawable.ic_trash, 0xFFE0563F, "删除", new Runnable() {
@@ -2378,14 +2356,20 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 手写笔书写时，手掌与手指全部忽略\n\n"
                 + "【菜单 ⋯】\n"
                 + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 纸张·背景 / 缩放与适应 /\n"
-                + "压感监视 / 省电 / 重命名 / 导出 PNG / 导出 SVG / 分享到微信 / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "【导出格式】\n"
+                + "· 菜单「导出…」、手稿卡片「导出…」或手稿库批量「导出…」选择格式：\n"
+                + "  PNG（无损位图）/ JPG（有损小体积）/ WebP（高压缩比）→ 图片/素笺\n"
+                + "  SVG（矢量）/ PDF（A4 页面文档）/ 无损 JSON（可重新导入）→ 下载/素笺\n"
+                + "· 均为整页画布（含纸张底纹、背景色与全部笔迹），PNG/JPG/WebP 2× 分辨率、长边 ≤3600px\n"
+                + "· 手稿库多选批量导出 PDF 时，自动合并为一个多页 PDF；空白手稿自动跳过\n\n"
                 + "【纸张 · 背景】\n"
                 + "· 菜单「纸张 · 背景」可选：点阵纸 / 横格线 / 空白（无底纹）\n"
                 + "· 背景色提供 8 种浅色预设（宣纸 / 米白 / 纯白 / 淡青 / 淡粉 / 淡黄 / 护眼绿 / 灰蓝）+ 自定义取色\n"
-                + "· 背景随每份手稿单独保存；画布、缩略图、PNG 与 SVG 导出均保持一致\n\n"
+                + "· 背景随每份手稿单独保存；画布、缩略图与所有导出格式均保持一致\n\n"
                 + "【分享到微信】\n"
-                + "· 菜单 ⋯ 或手稿卡片菜单 →「分享 PNG 到微信」/「分享 SVG 到微信」\n"
-                + "· 分享内容为整页画布（当前画布整页 + 全部笔迹，含纸张底纹与背景色），不是截图或笔迹裁剪图\n"
+                + "· 菜单 ⋯ 或手稿卡片菜单 →「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON\n"
+                + "· 分享内容为整页画布（含纸张底纹与背景色）或对应源文件，不是截图或笔迹裁剪图\n"
                 + "· 已安装微信时直接进入微信发送界面；未安装时弹出系统分享选择器\n"
                 + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
                 + "【横竖屏】\n"
@@ -3080,32 +3064,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 renameCurrent();
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_download, "导出 PNG", "整页画布 · 含背景与全部笔迹", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_download, "导出…", "PNG / JPG / WebP / SVG / PDF / 无损 JSON · 整页画布", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
-                exportPng();
+                showExportPicker(MODE_CURRENT, null, null);
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_download, "导出 SVG", "整页画布 · 矢量格式 · 任意放大不失真", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_share, "分享到微信…", "选择格式（PNG / JPG / WebP / SVG / PDF / JSON）直接发给微信好友", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
-                exportSvg();
-            }
-        }));
-        menuBox.addView(itemRow(R.drawable.ic_share, "分享 PNG 到微信", "整页画布（非裁剪截图）· 直接发送给微信好友", new Runnable() {
-            @Override
-            public void run() {
-                closeMenu(true);
-                shareCurrentPng();
-            }
-        }));
-        menuBox.addView(itemRow(R.drawable.ic_share, "分享 SVG 到微信", "整页画布 · 矢量 SVG 文件 · 通过微信发送", new Runnable() {
-            @Override
-            public void run() {
-                closeMenu(true);
-                shareCurrentSvg();
+                showSharePicker(null);
             }
         }));
         menuBox.addView(itemRow(R.drawable.ic_download, "无损导出 .json", "导出原始手稿 JSON · 完整保留笔迹与设置 · 可重新导入", new Runnable() {
@@ -3212,9 +3182,111 @@ public class MainActivity extends Activity implements NoteView.Listener {
         });
     }
 
-    private void exportPng() {
-        if (nv.strokeCount() == 0) {
+    // ---------- 导出 / 分享格式选择 ----------
+    /** 导出格式选择面板：当前编辑器 / 单手稿卡片 / 手稿库批量。 */
+    private void showExportPicker(final int mode, final String noteId, final ArrayList<String> ids) {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text("导出格式", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+        int cnt = ids == null ? 0 : ids.size();
+        TextView sub = text(mode == MODE_BATCH
+                        ? "已选 " + cnt + " 份 · PDF 合并为多页文件"
+                        : "整页画布 · 含纸张背景与全部笔迹",
+                11.5f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dpi(this, 3f);
+        slp.bottomMargin = Ui.dpi(this, 8f);
+        box.addView(sub, slp);
+
+        final String[] titles = {"PNG 图片", "JPG 图片", "WebP 图片", "SVG 矢量", "PDF 文档", "无损 JSON"};
+        final String[] descs = {
+                "无损位图 · 2× 分辨率 → 图片/素笺",
+                "有损压缩 · 体积更小 → 图片/素笺",
+                "高压缩比 · 体积最小 → 图片/素笺",
+                "矢量 · 任意放大不失真 → 下载/素笺",
+                mode == MODE_BATCH ? "合并为多页 PDF → 下载/素笺" : "A4 页面文档 · 可打印 → 下载/素笺",
+                "原始手稿 · 可重新导入 → 下载/素笺"
+        };
+        for (int i = 0; i < Exporters.FMT_COUNT; i++) {
+            final int fmt = i;
+            box.addView(itemRow(R.drawable.ic_download, titles[i], descs[i], new Runnable() {
+                @Override
+                public void run() {
+                    dl.dismiss();
+                    if (mode == MODE_CURRENT) exportCurrentFormat(fmt);
+                    else if (mode == MODE_NOTE) exportNotesFormat(Collections.singletonList(noteId), fmt, true);
+                    else exportNotesFormat(ids, fmt, false);
+                }
+            }));
+        }
+        box.addView(actionRow(R.drawable.ic_close, 0xFF9A958A, "取消", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+            }
+        }));
+        presentPanel(dl, box, 350f);
+    }
+
+    /** 分享到微信格式选择面板；noteId 为 null 表示分享当前编辑器手稿。 */
+    private void showSharePicker(final String noteId) {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text("分享到微信", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+        TextView sub = text("选择格式后发微信 · 未装微信则用系统分享", 11.5f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dpi(this, 3f);
+        slp.bottomMargin = Ui.dpi(this, 8f);
+        box.addView(sub, slp);
+
+        final String[] titles = {"PNG 图片", "JPG 图片", "WebP 图片", "SVG 矢量", "PDF 文档", "无损 JSON"};
+        final String[] descs = {
+                "整页画布 · 无损图片",
+                "整页画布 · 小体积图片",
+                "整页画布 · 高压缩图片",
+                "整页画布 · 矢量文件",
+                "整页画布 · A4 文档",
+                "源文件 · 对方可导入继续编辑"
+        };
+        for (int i = 0; i < Exporters.FMT_COUNT; i++) {
+            final int fmt = i;
+            box.addView(itemRow(R.drawable.ic_share, titles[i], descs[i], new Runnable() {
+                @Override
+                public void run() {
+                    dl.dismiss();
+                    if (noteId == null) shareCurrentFormat(fmt);
+                    else shareNoteFormat(noteId, fmt);
+                }
+            }));
+        }
+        box.addView(actionRow(R.drawable.ic_close, 0xFF9A958A, "取消", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+            }
+        }));
+        presentPanel(dl, box, 350f);
+    }
+
+    // ---------- 导出：当前编辑器（整页画布） ----------
+    private void exportCurrentFormat(int fmt) {
+        if (nv == null || nv.strokeCount() == 0) {
             toast("画布为空，无法导出");
+            return;
+        }
+        if (fmt == Exporters.FMT_SVG) {
+            exportSvg();
+            return;
+        }
+        if (fmt == Exporters.FMT_JSON) {
+            nv.flushSave();
+            exportNotesLossless(Collections.singletonList(curId), true);
             return;
         }
         final Bitmap bmp;
@@ -3229,12 +3301,16 @@ public class MainActivity extends Activity implements NoteView.Listener {
             return;
         }
         final String title = curTitle;
-        final int bw = bmp.getWidth();
-        final int bh = bmp.getHeight();
+        final int f = fmt;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final String msg = writeExport(bmp, title, bw, bh);
+                final String msg;
+                if (f == Exporters.FMT_PDF) {
+                    msg = writePdfFile(Collections.singletonList(bmp), title);
+                } else {
+                    msg = writePicturesFile(bmp, title, f);
+                }
                 try {
                     bmp.recycle();
                 } catch (Throwable ignored) {
@@ -3249,13 +3325,19 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }, "sujian-export").start();
     }
 
-    private String writeExport(Bitmap bmp, String title, int bw, int bh) {
+    /** 把位图编码为 PNG / JPG / WebP 并写入 MediaStore Pictures/素笺；返回提示文案。 */
+    private String writePicturesFile(Bitmap bmp, String title, int fmt) {
+        if (bmp == null || !Exporters.isBitmap(fmt)) return "导出失败";
+        final int q = fmt == Exporters.FMT_JPG ? Exporters.QUALITY_JPG
+                : (fmt == Exporters.FMT_WEBP ? Exporters.QUALITY_WEBP : 100);
+        byte[] data = Exporters.encodeBitmap(bmp, fmt, q);
+        if (data == null) return "导出失败：编码失败";
         Uri uri = null;
         try {
-            String name = safeName(title) + "-" + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date()) + ".png";
+            String name = safeName(title) + "-" + stampForFile() + "." + Exporters.extOf(fmt);
             ContentValues v = new ContentValues();
             v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
-            v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+            v.put(MediaStore.Images.Media.MIME_TYPE, Exporters.mimeOf(fmt));
             v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/素笺");
             v.put(MediaStore.Images.Media.IS_PENDING, 1);
             uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
@@ -3265,9 +3347,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 getContentResolver().delete(uri, null, null);
                 return "导出失败：无法写入";
             }
-            boolean ok;
             try {
-                ok = bmp.compress(Bitmap.CompressFormat.PNG, 100, os);
+                os.write(data);
                 os.flush();
             } finally {
                 try {
@@ -3275,14 +3356,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 } catch (Throwable ignored) {
                 }
             }
-            if (!ok) {
-                getContentResolver().delete(uri, null, null);
-                return "导出失败：编码失败";
-            }
             ContentValues done = new ContentValues();
             done.put(MediaStore.Images.Media.IS_PENDING, 0);
             getContentResolver().update(uri, done, null, null);
-            return "已导出 PNG · " + bw + "×" + bh + " → Pictures/素笺";
+            return "已导出 " + Exporters.nameOf(fmt) + " · " + bmp.getWidth() + "×" + bmp.getHeight() + " → 图片/素笺";
         } catch (Throwable t) {
             if (uri != null) {
                 try {
@@ -3292,6 +3369,211 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
             return "导出失败：" + t.getClass().getSimpleName();
         }
+    }
+
+    /** 把字节写入 MediaStore Downloads/素笺/<标题>-<时间>.<ext>。 */
+    private boolean writeDownloadBytes(byte[] data, String title, String ext, String mime) {
+        if (data == null || data.length == 0) return false;
+        Uri uri = null;
+        try {
+            String name = safeName(title) + "-" + stampForFile() + "." + ext;
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            v.put(MediaStore.Downloads.MIME_TYPE, mime);
+            v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/素笺");
+            v.put(MediaStore.Downloads.IS_PENDING, 1);
+            uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) return false;
+            OutputStream os = getContentResolver().openOutputStream(uri);
+            if (os == null) {
+                getContentResolver().delete(uri, null, null);
+                return false;
+            }
+            try {
+                os.write(data);
+                os.flush();
+            } finally {
+                try {
+                    os.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            return true;
+        } catch (Throwable t) {
+            if (uri != null) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        }
+    }
+
+    /** 把一页或多页整页画布位图合成 PDF，写入 Download/素笺；返回提示文案。 */
+    private String writePdfFile(List<Bitmap> pages, String title) {
+        byte[] pdf = Exporters.buildPdf(pages, title);
+        if (pdf == null || pdf.length == 0) return "导出失败：PDF 生成失败";
+        if (!writeDownloadBytes(pdf, title, "pdf", "application/pdf")) return "导出失败：无法写入 PDF";
+        return "已导出 PDF · " + pages.size() + " 页 · " + Math.max(1, pdf.length / 1024) + " KB → 下载/素笺";
+    }
+
+    /** 手稿库单份 / 批量导出统一分发：PDF 走多页合并，其余逐份导出。 */
+    private void exportNotesFormat(final List<String> ids, final int fmt, final boolean single) {
+        if (ids == null || ids.isEmpty()) {
+            toast("没有可导出的手稿");
+            return;
+        }
+        if (fmt == Exporters.FMT_PDF) {
+            exportNotesPdfMerged(ids, single);
+            return;
+        }
+        if (fmt == Exporters.FMT_JSON) {
+            exportNotesLossless(ids, single);
+            return;
+        }
+        if (fmt == Exporters.FMT_SVG) {
+            exportNotesSvg(ids, single);
+            return;
+        }
+        final ArrayList<String> list = new ArrayList<>(ids);
+        final float[] minPage = screenPageDp();
+        final int f = fmt;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int ok = 0;
+                int fail = 0;
+                String firstName = "手稿";
+                for (String id : list) {
+                    NoteStore.NoteData nd = store.read(id);
+                    if (nd == null || nd.strokes == null || nd.strokes.isEmpty()) {
+                        fail++;
+                        continue;
+                    }
+                    float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                    Bitmap bmp = null;
+                    if (fr != null) {
+                        try {
+                            bmp = Ink.renderExportFrame(nd.strokes, nd.paperStyle, nd.paperColor, d, nd.powerSave,
+                                    fr[0], fr[1], fr[2], fr[3]);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    boolean done = false;
+                    if (bmp != null) {
+                        String msg = writePicturesFile(bmp, nd.title, f);
+                        done = msg != null && msg.startsWith("已导出");
+                        try {
+                            bmp.recycle();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (done) {
+                        if (ok == 0) firstName = nd.title;
+                        ok++;
+                    } else {
+                        fail++;
+                    }
+                }
+                final int fok = ok;
+                final int ffail = fail;
+                final String first = firstName;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        String name = Exporters.nameOf(f);
+                        if (fok <= 0) {
+                            toast(name + " 导出失败（空白手稿没有笔迹）");
+                        } else if (single) {
+                            toast("已导出 " + name + "「" + first + "」→ 图片/素笺");
+                        } else {
+                            toast("已导出 " + name + " " + fok + " 份 → 图片/素笺" + (ffail > 0 ? " · " + ffail + " 份失败" : ""));
+                        }
+                    }
+                });
+            }
+        }, "sujian-export-img").start();
+    }
+
+    /** 手稿库导出 PDF：单手稿单页，批量时把全部有笔迹的手稿合并为一个多页 PDF。 */
+    private void exportNotesPdfMerged(final List<String> ids, final boolean single) {
+        final ArrayList<String> list = new ArrayList<>(ids);
+        final float[] minPage = screenPageDp();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                PdfDocument doc = new PdfDocument();
+                int pages = 0;
+                int skipped = 0;
+                String firstName = "手稿";
+                String msg;
+                try {
+                    for (String id : list) {
+                        NoteStore.NoteData nd = store.read(id);
+                        if (nd == null || nd.strokes == null || nd.strokes.isEmpty()) {
+                            skipped++;
+                            continue;
+                        }
+                        float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                        Bitmap bmp = null;
+                        if (fr != null) {
+                            try {
+                                bmp = Ink.renderExportFrame(nd.strokes, nd.paperStyle, nd.paperColor, d, nd.powerSave,
+                                        fr[0], fr[1], fr[2], fr[3]);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        boolean added = bmp != null && Exporters.appendPdfPage(doc, bmp, pages + 1);
+                        if (bmp != null) {
+                            try {
+                                bmp.recycle();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (added) {
+                            if (pages == 0) firstName = nd.title;
+                            pages++;
+                        } else {
+                            skipped++;
+                        }
+                    }
+                    if (pages == 0) {
+                        msg = "导出失败：没有可导出的笔迹";
+                    } else {
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        doc.writeTo(bos);
+                        byte[] pdf = bos.toByteArray();
+                        String outTitle = single ? firstName : "素笺手稿合集";
+                        if (!writeDownloadBytes(pdf, outTitle, "pdf", "application/pdf")) {
+                            msg = "导出失败：无法写入 PDF";
+                        } else if (single) {
+                            msg = "已导出 PDF「" + firstName + "」· " + Math.max(1, pdf.length / 1024) + " KB → 下载/素笺";
+                        } else {
+                            msg = "已导出 PDF · 合并 " + pages + " 页" + (skipped > 0 ? " · 跳过 " + skipped + " 份空白" : "")
+                                    + " · " + Math.max(1, pdf.length / 1024) + " KB → 下载/素笺";
+                        }
+                    }
+                } catch (Throwable t) {
+                    msg = "导出失败：" + t.getClass().getSimpleName();
+                } finally {
+                    try {
+                        doc.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                final String fm = msg;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        toast(fm);
+                    }
+                });
+            }
+        }, "sujian-export-pdf").start();
     }
 
     // ---------- SVG 矢量导出 ----------
@@ -3417,7 +3699,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     // =====================================================================
-    //  分享到微信（PNG / SVG）
+    //  分享到微信（PNG / JPG / WebP / SVG / PDF / JSON）
     // =====================================================================
     private static String stampForFile() {
         return new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
@@ -3454,15 +3736,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }
     }
 
-    private File writeShareBitmap(Bitmap bmp, String name) {
-        if (bmp == null) return null;
+    private File writeShareBytes(byte[] data, String name) {
+        if (data == null || data.length == 0 || name == null) return null;
         try {
             File dir = ShareProvider.shareDir(this);
             cleanupShareDir(dir);
             File f = new File(dir, name);
             FileOutputStream fos = new FileOutputStream(f);
             try {
-                if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)) return null;
+                fos.write(data);
                 fos.flush();
             } finally {
                 try {
@@ -3474,6 +3756,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** 把位图编码为指定格式（PNG / JPG / WebP）并写入分享缓存目录。 */
+    private File writeShareBitmap(Bitmap bmp, String name, int fmt) {
+        if (bmp == null || !Exporters.isBitmap(fmt)) return null;
+        int q = fmt == Exporters.FMT_JPG ? Exporters.QUALITY_JPG
+                : (fmt == Exporters.FMT_WEBP ? Exporters.QUALITY_WEBP : 100);
+        return writeShareBytes(Exporters.encodeBitmap(bmp, fmt, q), name);
     }
 
     private File writeShareText(String text, String name) {
@@ -3521,15 +3811,43 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toast("正在分享到微信 · " + t);
             } else {
                 startActivity(Intent.createChooser(it, "分享到"));
+                toast("已打开发送方式 · " + t);
             }
         } catch (Throwable ex) {
             toast("分享失败：" + ex.getClass().getSimpleName());
         }
     }
 
-    private void shareCurrentPng() {
+    /** 分享当前编辑器手稿到微信：按格式渲染整页画布 / 源文件到缓存并调起分享。 */
+    private void shareCurrentFormat(final int fmt) {
         if (nv == null || nv.strokeCount() == 0) {
             toast("画布为空，无法分享");
+            return;
+        }
+        final String title = curTitle;
+        if (fmt == Exporters.FMT_SVG) {
+            shareCurrentSvg();
+            return;
+        }
+        if (fmt == Exporters.FMT_JSON) {
+            nv.flushSave();
+            final String json = store.exportJson(curId);
+            if (json == null) {
+                toast("分享失败");
+                return;
+            }
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final File f = writeShareText(json, safeName(title) + "-" + stampForFile() + ".json");
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            shareToWechat(f, Exporters.mimeOf(fmt), title);
+                        }
+                    });
+                }
+            }, "sujian-share-json").start();
             return;
         }
         final Bitmap bmp;
@@ -3543,23 +3861,35 @@ public class MainActivity extends Activity implements NoteView.Listener {
             toast("分享失败");
             return;
         }
-        final String title = curTitle;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                File f = writeShareBitmap(bmp, safeName(title) + "-" + stampForFile() + ".png");
-                try {
-                    bmp.recycle();
-                } catch (Throwable ignored) {
+                File f = null;
+                if (fmt == Exporters.FMT_PDF) {
+                    byte[] pdf = Exporters.buildPdf(Collections.singletonList(bmp), title);
+                    try {
+                        bmp.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                    if (pdf != null && pdf.length > 0) {
+                        f = writeShareBytes(pdf, safeName(title) + "-" + stampForFile() + ".pdf");
+                    }
+                } else {
+                    f = writeShareBitmap(bmp, safeName(title) + "-" + stampForFile() + "." + Exporters.extOf(fmt), fmt);
+                    try {
+                        bmp.recycle();
+                    } catch (Throwable ignored) {
+                    }
                 }
+                final File ff = f;
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
-                        shareToWechat(f, "image/png", title);
+                        shareToWechat(ff, Exporters.mimeOf(fmt), title);
                     }
                 });
             }
-        }, "sujian-share-png").start();
+        }, "sujian-share-file").start();
     }
 
     private void shareCurrentSvg() {
@@ -3593,7 +3923,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }, "sujian-share-svg").start();
     }
 
-    private void shareNotePng(final String id) {
+    /** 手稿库卡片分享到微信：按格式从存储读出手稿并渲染整页画布 / 源文件到缓存。 */
+    private void shareNoteFormat(final String id, final int fmt) {
         final float density = d;
         final float[] minPage = screenPageDp();
         new Thread(new Runnable() {
@@ -3609,68 +3940,53 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     });
                     return;
                 }
-                Bitmap bmp = null;
-                float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
-                if (fr != null) {
-                    try {
-                        bmp = Ink.renderExportFrame(nd.strokes, nd.paperStyle, nd.paperColor, density, nd.powerSave,
-                                fr[0], fr[1], fr[2], fr[3]);
-                    } catch (Throwable ignored) {
-                    }
-                }
-                if (bmp == null) {
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            toast("分享失败");
-                        }
-                    });
-                    return;
-                }
-                final File f = writeShareBitmap(bmp, safeName(nd.title) + "-" + stampForFile() + ".png");
+                final String title = nd.title;
+                File f = null;
                 try {
-                    bmp.recycle();
+                    if (fmt == Exporters.FMT_SVG) {
+                        float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                        String svg = fr == null ? null : Ink.buildSvgFrame(nd.strokes, title, nd.paperStyle,
+                                nd.paperColor, fr[0], fr[1], fr[2], fr[3]);
+                        f = writeShareText(svg, safeName(title) + "-" + stampForFile() + ".svg");
+                    } else if (fmt == Exporters.FMT_JSON) {
+                        String json = store.exportJson(id);
+                        f = writeShareText(json, safeName(title) + "-" + stampForFile() + ".json");
+                    } else {
+                        float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
+                        Bitmap bmp = null;
+                        if (fr != null) {
+                            try {
+                                bmp = Ink.renderExportFrame(nd.strokes, nd.paperStyle, nd.paperColor, density, nd.powerSave,
+                                        fr[0], fr[1], fr[2], fr[3]);
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (bmp != null) {
+                            if (fmt == Exporters.FMT_PDF) {
+                                byte[] pdf = Exporters.buildPdf(Collections.singletonList(bmp), title);
+                                if (pdf != null && pdf.length > 0) {
+                                    f = writeShareBytes(pdf, safeName(title) + "-" + stampForFile() + ".pdf");
+                                }
+                            } else {
+                                f = writeShareBitmap(bmp, safeName(title) + "-" + stampForFile() + "." + Exporters.extOf(fmt), fmt);
+                            }
+                            try {
+                                bmp.recycle();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
                 } catch (Throwable ignored) {
                 }
-                final String title = nd.title;
+                final File ff = f;
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
-                        shareToWechat(f, "image/png", title);
+                        shareToWechat(ff, Exporters.mimeOf(fmt), title);
                     }
                 });
             }
-        }, "sujian-share-png").start();
-    }
-
-    private void shareNoteSvg(final String id) {
-        final float[] minPage = screenPageDp();
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                NoteStore.NoteData nd = store.read(id);
-                if (nd == null || nd.strokes == null || nd.strokes.isEmpty()) {
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            toast("空白手稿没有可分享的笔迹");
-                        }
-                    });
-                    return;
-                }
-                float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
-                final String svg = fr == null ? null : Ink.buildSvgFrame(nd.strokes, nd.title, nd.paperStyle,
-                        nd.paperColor, fr[0], fr[1], fr[2], fr[3]);
-                final File f = writeShareText(svg, safeName(nd.title) + "-" + stampForFile() + ".svg");
-                final String title = nd.title;
-                ui.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        shareToWechat(f, "image/svg+xml", title);
-                    }
-                });
-            }
-        }, "sujian-share-svg").start();
+        }, "sujian-share-note").start();
     }
 
     // =====================================================================

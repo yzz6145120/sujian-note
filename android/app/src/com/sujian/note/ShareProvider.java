@@ -11,7 +11,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 
 /**
- * ShareProvider —— 把缓存目录 cache/share 下导出的 PNG / SVG 以 content:// 只读共享给微信等应用。
+ * ShareProvider —— 把缓存目录 cache/share 下导出的 PNG / JPG / WebP / SVG / PDF / JSON 以 content:// 只读共享给微信等应用。
  * 不导出（exported=false），仅通过 Intent.FLAG_GRANT_READ_URI_PERMISSION 临时授权。
  */
 public class ShareProvider extends ContentProvider {
@@ -56,7 +56,10 @@ public class ShareProvider extends ContentProvider {
     public String getType(Uri uri) {
         String n = uri == null || uri.getLastPathSegment() == null ? "" : uri.getLastPathSegment().toLowerCase();
         if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".webp")) return "image/webp";
         if (n.endsWith(".svg")) return "image/svg+xml";
+        if (n.endsWith(".pdf")) return "application/pdf";
         if (n.endsWith(".json")) return "application/json";
         return "application/octet-stream";
     }
