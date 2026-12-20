@@ -16,3 +16,9 @@ tools/platform/
 .idea/
 *.iml
 .DS_Store
+
+# 本地截图与临时工具
+shots/
+tools/adb.sh
+tools/shot.sh
+tools/resize_shots.ps1

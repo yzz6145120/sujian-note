@@ -18,6 +18,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.util.Log;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -84,6 +86,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int eraserSize = 0;
     private boolean powerSave = false;
     private boolean hudVisible = true;
+    private int paperStyle = Ink.PAPER_DOT;
+    private String paperColor = Ink.PAPER_DEFAULT;
 
     // ---------- 相机（lock 保护） ----------
     private float vs, vtx, vty;
@@ -104,6 +108,43 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int penPointerId = -1;
     private boolean penEraseMode;
     private float lastSx, lastSy, pSmooth;
+
+    // 手写笔侧键（按钮）：按住书写=临时橡皮；悬空单击=画笔/橡皮切换；双击=画笔红/黑互切（荧光笔换色）
+    private static final String TAG = "SujianStylus";
+    private static final long BTN_DBL_MS = 360;   // 双击判定窗口 & 单击延迟
+    private static final long BTN_LONG_MS = 600;  // 超过视为长按，不当作点击
+    private static final long BTN_DEDUPE_MS = 70; // 同一次按键的重复上报去重
+    // OPPO Pencil 3 的 BLE HID 按键上报 Linux KEY_F21 → Android 16+ KEYCODE_F21 = 334
+    private static final int KC_F21 = 334;
+    private static final int KC_F22 = 335;
+    private static final int KC_F23 = 336;
+    private static final int KC_F24 = 337;
+    private boolean btnTempErase;   // 当前笔迹由侧键触发临时橡皮
+    private boolean btnConsumed;    // 本次按键已用于擦除，抬起时不当作点击
+    private boolean btnKeyDown;
+    private long btnKeyDownTime;
+    private boolean btnPendingSingle;
+    private long btnLastRawTime;
+    private long btnKeySeenTime;
+    private boolean hoverBtnState;
+    private long hoverBtnDownTime;
+    // 悬停位置（橡皮落点指示环）
+    private boolean hoverActive;
+    private float hoverSx, hoverSy;
+    private int hoverTool;
+    private int lastInkTool = TOOL_PEN;
+    private final Runnable btnSingleRunnable = new Runnable() {
+        @Override
+        public void run() {
+            synchronized (lock) {
+                if (!btnPendingSingle) return;
+                btnPendingSingle = false;
+                toggleEraserFromButtonLocked();
+                dirty = true;
+                lock.notifyAll();
+            }
+        }
+    };
     private final Path livePath = new Path();
     private final float[] liveCaps = new float[6];
 
@@ -116,11 +157,18 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     // 橡皮
     private boolean erasing;
     private float eraseLastWx, eraseLastWy;
+    private long lastEraseDownTime;
+    private float lastEraseDownSx, lastEraseDownSy;
 
     // 选择
     private boolean selDragPending, selDragActive;
     private float selDownSx, selDownSy;
     private float selDx, selDy;
+    // 选区缩放（拖四角手柄）：以对角为锚点的等比缩放
+    private boolean selScaleActive;
+    private int selScaleCorner = -1;
+    private float selScaleAx, selScaleAy;
+    private float selScaleDownSx, selScaleDownSy, selScaleStartDist = 1f, selScaleFactor = 1f;
     private final HashMap<Long, float[]> selOrig = new HashMap<>();
     private boolean lassoActive;
     private float[] lassoXs = new float[128], lassoYs = new float[128];
@@ -154,6 +202,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private final Paint paperPaint = new Paint();
     private final Paint highlightPaint = new Paint();
     private final Paint dotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint selHandleFill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint selHandleStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint liveInkPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint liveHlPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -165,11 +216,17 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private final Paint pillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pillStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ringTextPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    // 橡皮悬停/擦除指示环
+    private final Paint cursorFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cursorHaloPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cursorStrokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cursorDashPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint cursorDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
     private boolean paperValid;
-    private int paperW, paperH;
+    private int paperW, paperH, paperKey;
     private boolean dotsValid;
-    private int dotsW, dotsH;
+    private int dotsW, dotsH, dotsStyle, dotsColorKey;
     private float dotsVs, dotsVtx, dotsVty;
     private float[] dotPts;
     private int dotCount;
@@ -184,6 +241,13 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private final float[] touchWave = new float[WAVE_N];
     private int penWaveHead, touchWaveHead;
     private volatile int penWaveLen, touchWaveLen;
+    // 按键 / 侧键信号监视（HUD 显示 + logcat 排查）
+    public volatile String hudKeySig = "—";
+    public volatile int hudKeyCount;
+    public volatile String hudBtnSig = "—";
+    public volatile int hudBtnCount;
+    public volatile int hudSigSeq;
+    private int lastTouchBtnState;
     private long fpsWindow;
     private int frameCount, evtCount;
 
@@ -227,6 +291,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         highlightPaint.setStyle(Paint.Style.FILL);
         dotPaint.setStyle(Paint.Style.STROKE);
         dotPaint.setStrokeCap(Paint.Cap.ROUND);
+        linePaint.setStyle(Paint.Style.STROKE);
+        selHandleFill.setStyle(Paint.Style.FILL);
+        selHandleFill.setColor(0xFFFFFDF8);
+        selHandleStroke.setStyle(Paint.Style.STROKE);
+        selHandleStroke.setColor(ACCENT);
+        selHandleStroke.setStrokeWidth(2f * density);
 
         strokePaint.setStyle(Paint.Style.FILL);
         liveInkPaint.setStyle(Paint.Style.FILL);
@@ -259,6 +329,17 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         pillStrokePaint.setColor(0x30FFFFFF);
         ringTextPaint.setColor(0xFFF6F1E6);
         ringTextPaint.setTextAlign(Paint.Align.CENTER);
+
+        cursorFillPaint.setStyle(Paint.Style.FILL);
+        cursorHaloPaint.setStyle(Paint.Style.STROKE);
+        cursorHaloPaint.setColor(0xE6FFFDF8);
+        cursorHaloPaint.setStrokeWidth(3.2f * density);
+        cursorStrokePaint.setStyle(Paint.Style.STROKE);
+        cursorStrokePaint.setStrokeWidth(1.8f * density);
+        cursorDashPaint.setStyle(Paint.Style.STROKE);
+        cursorDashPaint.setStrokeWidth(1.8f * density);
+        cursorDashPaint.setPathEffect(new DashPathEffect(new float[]{5.5f * density, 4f * density}, 0f));
+        cursorDotPaint.setStyle(Paint.Style.FILL);
     }
 
     // =====================================================================
@@ -281,8 +362,22 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     @Override
     public void surfaceChanged(SurfaceHolder h, int format, int width, int height) {
         synchronized (lock) {
+            int oldW = sw, oldH = sh;
             sw = width;
             sh = height;
+            if (oldW > 0 && oldH > 0 && (oldW != width || oldH != height) && width > 0 && height > 0) {
+                if (fitted) {
+                    // 横竖屏切换：适应视图模式下重新适配
+                    zoomFitLocked();
+                } else {
+                    // 保持视口中心对应的世界坐标不变
+                    float cwx = (oldW * 0.5f - vtx) / vs;
+                    float cwy = (oldH * 0.5f - vty) / vs;
+                    vtx = width * 0.5f - cwx * vs;
+                    vty = height * 0.5f - cwy * vs;
+                    camerasChangedLocked();
+                }
+            }
             layersDirty = true;
             dotsValid = false;
             paperValid = false;
@@ -384,28 +479,56 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     // =====================================================================
     //  绘制
     // =====================================================================
+    private int paperBgLocked() {
+        return Ink.paperArgb(paperColor);
+    }
+
     private void ensurePaperLocked(int w, int h) {
-        if (paperValid && paperW == w && paperH == h) return;
+        int bg = paperBgLocked();
+        if (paperValid && paperW == w && paperH == h && paperKey == bg) return;
         paperPaint.setShader(new LinearGradient(0f, 0f, 0f, h,
-                new int[]{0xFFFAF7EF, 0xFFF6F1E6, 0xFFEFE8DA},
+                new int[]{Ink.paperTopColor(bg), bg, Ink.paperBottomColor(bg)},
                 new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        int glow = Ink.isDarkPaper(bg) ? 0x14FFFFFF : 0x30FFFFFF;
         highlightPaint.setShader(new RadialGradient(w * 0.10f, -h * 0.08f, Math.max(w, h) * 0.78f,
-                new int[]{0x30FFFFFF, 0x00FFFFFF}, new float[]{0f, 1f}, Shader.TileMode.CLAMP));
+                new int[]{glow, glow & 0x00FFFFFF}, new float[]{0f, 1f}, Shader.TileMode.CLAMP));
         paperW = w;
         paperH = h;
+        paperKey = bg;
         paperValid = true;
         dotsValid = false;
     }
 
+    /** 横格线：世界坐标每 LINE_SPACING 一条水平线，线宽固定屏幕 1dp 左右，随缩放对齐纸面。 */
+    private void drawRuledLinesLocked(Canvas c, int w, int h) {
+        float spacing = Ink.LINE_SPACING * vs;
+        if (spacing < Ink.LINE_MIN_SCREEN_DP * density || spacing <= 0.01f) return;
+        int bg = paperBgLocked();
+        linePaint.setColor(Ink.paperLineColor(bg));
+        linePaint.setStrokeWidth(1.05f * density);
+        float wy0 = (0f - vty) / vs, wy1 = (h - vty) / vs;
+        int ky0 = (int) Math.ceil(wy0 / Ink.LINE_SPACING);
+        int ky1 = (int) Math.floor(wy1 / Ink.LINE_SPACING);
+        for (int ky = ky0; ky <= ky1; ky++) {
+            float sy = ky * Ink.LINE_SPACING * vs + vty;
+            c.drawLine(0f, sy, w, sy, linePaint);
+        }
+    }
+
     private void ensureDotsLocked(int w, int h) {
-        if (dotsValid && dotsW == w && dotsH == h && dotsVs == vs && dotsVtx == vtx && dotsVty == vty) return;
+        int bg = paperBgLocked();
+        if (dotsValid && dotsW == w && dotsH == h && dotsVs == vs && dotsVtx == vtx && dotsVty == vty
+                && dotsStyle == paperStyle && dotsColorKey == bg) return;
         dotsW = w;
         dotsH = h;
         dotsVs = vs;
         dotsVtx = vtx;
         dotsVty = vty;
+        dotsStyle = paperStyle;
+        dotsColorKey = bg;
         dotsValid = true;
         dotCount = 0;
+        if (paperStyle != Ink.PAPER_DOT) return;
         float spacing = Ink.DOT_SPACING * vs;
         if (spacing < Ink.DOT_MIN_SCREEN_DP * density || spacing <= 0.01f) return;
         float wx0 = (0f - vtx) / vs, wx1 = (w - vtx) / vs;
@@ -426,7 +549,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (t > 1f) t = 1f;
         float rPx = (Ink.DOT_R_MIN + (Ink.DOT_R_MAX - Ink.DOT_R_MIN) * t) * density;
         dotPaint.setStrokeWidth(rPx * 2f);
-        dotPaint.setColor(Ink.DOT_COLOR);
+        dotPaint.setColor(Ink.paperDotColor(bg));
         int idx = 0;
         for (int ky = ky0; ky <= ky1; ky++) {
             float sy = ky * Ink.DOT_SPACING * vs + vty;
@@ -512,9 +635,13 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         ensurePaperLocked(w, h);
         c.drawRect(0f, 0f, w, h, paperPaint);
         if (!powerSave) c.drawRect(0f, 0f, w, h, highlightPaint);
-        ensureDotsLocked(w, h);
-        if (!powerSave && dotCount > 0 && dotPts != null) {
-            c.drawPoints(dotPts, 0, dotCount * 2, dotPaint);
+        if (paperStyle == Ink.PAPER_RULED) {
+            if (!powerSave) drawRuledLinesLocked(c, w, h);
+        } else if (paperStyle == Ink.PAPER_DOT) {
+            ensureDotsLocked(w, h);
+            if (!powerSave && dotCount > 0 && dotPts != null) {
+                c.drawPoints(dotPts, 0, dotCount * 2, dotPaint);
+            }
         }
         ensureLayersLocked(w, h);
         if (layersDirty) rebuildLayersLocked();
@@ -546,19 +673,93 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (!selIds.isEmpty()) drawSelectionBoxLocked(c);
         if (lassoActive) drawLassoLocked(c);
         if (closureCand && penDown) drawClosureRingLocked(c, now);
+        drawEraseCursorLocked(c);
+    }
+
+    /** 橡皮悬停 / 擦除时的落点指示环：半径 = 当前橡皮真实作用半径（世界半径 × 缩放）。 */
+    private void drawEraseCursorLocked(Canvas c) {
+        boolean eraserArmed = tool == TOOL_ERASER || penEraseMode || btnTempErase
+                || (btnKeyDown && tool != TOOL_SELECT);
+        if (!eraserArmed) return;
+        float cx, cy;
+        boolean active;
+        if (penDown && erasing) {
+            cx = eraseLastWx * vs + vtx;
+            cy = eraseLastWy * vs + vty;
+            active = true;
+        } else if (!penDown && hoverActive
+                && (hoverTool == MotionEvent.TOOL_TYPE_STYLUS || hoverTool == MotionEvent.TOOL_TYPE_ERASER)) {
+            cx = hoverSx;
+            cy = hoverSy;
+            active = false;
+        } else {
+            return;
+        }
+        float r = Ink.ER_R[Ink.clampSize(eraserSize)] * vs;
+        float minR = 7f * density;
+        if (r < minR) r = minR;
+        cursorFillPaint.setColor(active ? 0x2EF06A4A : 0x14F06A4A);
+        c.drawCircle(cx, cy, r, cursorFillPaint);
+        c.drawCircle(cx, cy, r, cursorHaloPaint);
+        Paint ring = eraserWhole ? cursorDashPaint : cursorStrokePaint;
+        ring.setColor(active ? 0xFFF06A4A : 0xFF3A352C);
+        c.drawCircle(cx, cy, r, ring);
+        if (!eraserWhole) {
+            cursorDotPaint.setColor(active ? 0xCCF06A4A : 0x993A352C);
+            c.drawCircle(cx, cy, 1.5f * density, cursorDotPaint);
+        }
+    }
+
+    private final float[] selBoxScratch = new float[4];
+
+    /** 选区包围盒屏幕坐标 [l,t,r,b]（含 5dp 内边距）；无选区返回 false。需持有 lock。 */
+    private boolean fillSelBoxScreenLocked(float[] out) {
+        if (selIds.isEmpty()) return false;
+        float[] bb = Ink.pointsBBox(strokes, selIds);
+        if (bb == null) return false;
+        float pad = 5f * density;
+        out[0] = bb[0] * vs + vtx - pad;
+        out[1] = bb[1] * vs + vty - pad;
+        out[2] = bb[2] * vs + vtx + pad;
+        out[3] = bb[3] * vs + vty + pad;
+        return true;
     }
 
     private void drawSelectionBoxLocked(Canvas c) {
         if (selIds.isEmpty() || sw <= 0 || sh <= 0) return;
-        float[] bb = Ink.pointsBBox(strokes, selIds);
-        if (bb == null) return;
-        float pad = 5f * density;
-        float l = bb[0] * vs + vtx - pad;
-        float t = bb[1] * vs + vty - pad;
-        float r = bb[2] * vs + vtx + pad;
-        float b = bb[3] * vs + vty + pad;
+        if (!fillSelBoxScreenLocked(selBoxScratch)) return;
+        float l = selBoxScratch[0], t = selBoxScratch[1], r = selBoxScratch[2], b = selBoxScratch[3];
         float rad = 7f * density;
         c.drawRoundRect(new RectF(l, t, r, b), rad, rad, selPaint);
+        // 四角缩放手柄（拖动等比缩放选区；对角为锚点）
+        float[] hx = {l, r, r, l};
+        float[] hy = {t, t, b, b};
+        float hr = 6f * density;
+        for (int i = 0; i < 4; i++) {
+            float rr = (selScaleActive && selScaleCorner == i) ? hr * 1.35f : hr;
+            c.drawCircle(hx[i], hy[i], rr, selHandleFill);
+            c.drawCircle(hx[i], hy[i], rr, selHandleStroke);
+        }
+    }
+
+    /** 命中选区四角缩放手柄返回 0..3（TL,TR,BR,BL），否则 -1。需持有 lock。 */
+    private int handleAtLocked(float sx, float sy) {
+        if (selIds.isEmpty()) return -1;
+        if (!fillSelBoxScreenLocked(selBoxScratch)) return -1;
+        float l = selBoxScratch[0], t = selBoxScratch[1], r = selBoxScratch[2], b = selBoxScratch[3];
+        float[] hx = {l, r, r, l};
+        float[] hy = {t, t, b, b};
+        float hit = 20f * density;
+        int best = -1;
+        float bestD = hit;
+        for (int i = 0; i < 4; i++) {
+            float dd = Ink.dist(sx, sy, hx[i], hy[i]);
+            if (dd <= bestD) {
+                bestD = dd;
+                best = i;
+            }
+        }
+        return best;
     }
 
     private void drawLassoLocked(Canvas c) {
@@ -628,8 +829,319 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER;
     }
 
+    /** 当前事件是否按着手写笔侧键（主/副/第三键任一）。 */
+    private static boolean hasStylusButton(MotionEvent ev) {
+        int bs = ev.getButtonState();
+        return (bs & (MotionEvent.BUTTON_STYLUS_PRIMARY
+                | MotionEvent.BUTTON_STYLUS_SECONDARY)) != 0;
+    }
+
+    private static String keyLabel(int kc) {
+        if (kc == KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY) return "STYLUS1";
+        if (kc == KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY) return "STYLUS2";
+        if (kc == KeyEvent.KEYCODE_STYLUS_BUTTON_TERTIARY) return "STYLUS3";
+        if (kc == KC_F21) return "F21";
+        if (kc == KC_F22) return "F22";
+        if (kc == KC_F23) return "F23";
+        if (kc == KC_F24) return "F24";
+        return null;
+    }
+
+    /** 记录任意到达 Activity 的 KeyEvent（仅显示/排查，不消费）。 */
+    public void noteKeySignal(KeyEvent ev) {
+        int kc = ev.getKeyCode();
+        int act = ev.getAction();
+        String arrow = act == KeyEvent.ACTION_DOWN ? "↓" : (act == KeyEvent.ACTION_UP ? "↑" : "?");
+        String nm = keyLabel(kc);
+        String s = (nm != null ? nm : String.valueOf(kc)) + arrow;
+        if (ev.getRepeatCount() > 0) s += "×" + (ev.getRepeatCount() + 1);
+        hudKeySig = s;
+        hudKeyCount = hudKeyCount + 1;
+        hudSigSeq++;
+        Log.i(TAG, "KEY code=" + kc + " act=" + act + " repeat=" + ev.getRepeatCount()
+                + " scan=" + ev.getScanCode() + " dev=" + ev.getDeviceId()
+                + " meta=0x" + Integer.toHexString(ev.getMetaState())
+                + " flags=0x" + Integer.toHexString(ev.getFlags())
+                + " src=0x" + Integer.toHexString(ev.getSource()));
+    }
+
+    /** 侧键是否处于按住状态（MotionEvent buttonState 或 KEYCODE_STYLUS_BUTTON_* / F21 按下）。需持有 lock。 */
+    private boolean btnHeldLocked(MotionEvent ev) {
+        return hasStylusButton(ev) || btnKeyDown;
+    }
+
+    /** 记录带按键状态的 MotionEvent（侧键按住书写 / 悬停按键 / 笔橡皮）。 */
+    private void noteBtnSignal(String sig) {
+        hudBtnSig = sig;
+        hudBtnCount = hudBtnCount + 1;
+        hudSigSeq++;
+        Log.d(TAG, "BTN " + sig);
+    }
+
+    /**
+     * 侧键是否以 KeyEvent 形式上报：
+     * Android 14+ 悬空按键走 KEYCODE_STYLUS_BUTTON_*（308/309/310）；
+     * OPPO Pencil 3 等 BLE 笔按键走 Linux KEY_F21 → Android 16+ KEYCODE_F21 = 334（F22~F24 一并兼容）。
+     */
+    public static boolean isStylusButtonKey(int keyCode) {
+        return keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_PRIMARY
+                || keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_SECONDARY
+                || keyCode == KeyEvent.KEYCODE_STYLUS_BUTTON_TERTIARY
+                || keyCode == KC_F21 || keyCode == KC_F22 || keyCode == KC_F23 || keyCode == KC_F24;
+    }
+
+    /** 由 Activity.dispatchKeyEvent 转发：侧键按下/松开（悬空单击、双击换色、按住书写擦除）。 */
+    public boolean onStylusButtonKey(int keyCode, KeyEvent ev) {
+        if (!isStylusButtonKey(keyCode)) return false;
+        int act = ev.getAction();
+        long now = ev.getEventTime();
+        synchronized (lock) {
+            Log.i(TAG, "key action=" + act + " code=" + keyCode + " label=" + keyLabel(keyCode)
+                    + " repeat=" + ev.getRepeatCount() + " tool=" + tool + " penDown=" + penDown);
+            btnKeySeenTime = now;
+            if (act == KeyEvent.ACTION_DOWN) {
+                if (ev.getRepeatCount() == 0) {
+                    btnKeyDown = true;
+                    btnKeyDownTime = now;
+                    btnConsumed = false;
+                    if (penDown) {
+                        // 笔尖正在画板上时按住侧键：收尾当前笔迹并立刻转为临时橡皮（按住画到哪擦到哪）
+                        btnConsumed = true;
+                        if (!erasing && (tool == TOOL_PEN || tool == TOOL_HL)) {
+                            enterButtonEraseLocked(lastSx, lastSy, now);
+                            Log.d(TAG, "button down mid-stroke -> temp eraser");
+                        }
+                    }
+                }
+            } else if (act == KeyEvent.ACTION_UP) {
+                if (btnKeyDown) {
+                    btnKeyDown = false;
+                    long held = now - btnKeyDownTime;
+                    if (btnTempErase) {
+                        // 松开侧键：结束临时橡皮，本次落笔剩余接触不再书写/擦除
+                        btnTempErase = false;
+                        penEraseMode = false;
+                        if (erasing) {
+                            erasing = false;
+                            pendingSnap = null;
+                            notifyContentLocked();
+                        }
+                        live = null;
+                        penDown = false;
+                        penPointerId = -1;
+                        hapticLocked(2);
+                    } else if (!btnConsumed && held < BTN_LONG_MS) {
+                        handleBtnClickLocked(now);
+                    }
+                    btnConsumed = false;
+                }
+            }
+            dirty = true;
+            lock.notifyAll();
+        }
+        return true;
+    }
+
+    /** 统一记录手写笔 / 鼠标悬停位置（橡皮指示环用）。需持有 lock。 */
+    private void updateHoverLocked(MotionEvent ev) {
+        int act = ev.getActionMasked();
+        if (act == MotionEvent.ACTION_HOVER_ENTER || act == MotionEvent.ACTION_HOVER_MOVE) {
+            if (ev.getPointerCount() <= 0) return;
+            hoverActive = true;
+            hoverSx = ev.getX(0);
+            hoverSy = ev.getY(0);
+            hoverTool = ev.getToolType(0);
+            dirty = true;
+            lock.notifyAll();
+        } else if (act == MotionEvent.ACTION_HOVER_EXIT) {
+            if (hoverActive) {
+                hoverActive = false;
+                dirty = true;
+                lock.notifyAll();
+            }
+        }
+    }
+
+    @Override
+    public boolean onHoverEvent(MotionEvent ev) {
+        synchronized (lock) {
+            updateHoverLocked(ev);
+        }
+        return true;
+    }
+
+    /**
+     * 手写笔 / 鼠标悬停事件入口（Activity.dispatchGenericMotionEvent 转发，避免被上层界面容器截走）：
+     * 记录悬停位置用于橡皮指示环；悬停时侧键状态变化也纳入点击判定。
+     */
+    public boolean onStylusHover(MotionEvent ev) {
+        int act = ev.getActionMasked();
+        if (act == MotionEvent.ACTION_HOVER_ENTER || act == MotionEvent.ACTION_HOVER_EXIT) {
+            synchronized (lock) {
+                updateHoverLocked(ev);
+            }
+            return true;
+        }
+        if (act == MotionEvent.ACTION_HOVER_MOVE) {
+            boolean btn = hasStylusButton(ev);
+            long now = ev.getEventTime();
+            synchronized (lock) {
+                updateHoverLocked(ev);
+                if (btn != hoverBtnState) {
+                    hoverBtnState = btn;
+                    Log.i(TAG, "hover button " + (btn ? "down" : "up") + " btnState=" + ev.getButtonState()
+                            + " tool=" + tool);
+                    noteBtnSignal("悬空" + (btn ? "↓" : "↑") + " bs" + Integer.toHexString(ev.getButtonState())
+                            + " tt" + ev.getToolType(0));
+                    if (btn) {
+                        hoverBtnDownTime = now;
+                    } else {
+                        // KeyEvent 通道已处理过的同一次按压（或正在书写/擦除）不再重复触发点击
+                        if (!btnConsumed && !btnKeyDown && !penDown && now - hoverBtnDownTime < BTN_LONG_MS
+                                && now - btnKeySeenTime > 600) {
+                            handleBtnClickLocked(now);
+                        }
+                    }
+                    dirty = true;
+                    lock.notifyAll();
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent ev) {
+        int act = ev.getActionMasked();
+        if (act == MotionEvent.ACTION_HOVER_ENTER || act == MotionEvent.ACTION_HOVER_MOVE
+                || act == MotionEvent.ACTION_HOVER_EXIT) {
+            return onStylusHover(ev);
+        }
+        return super.onGenericMotionEvent(ev);
+    }
+
+    /** 单击与双击的统一判定（需持有 lock）。 */
+    private void handleBtnClickLocked(long now) {
+        if (btnLastRawTime != 0 && now - btnLastRawTime < BTN_DEDUPE_MS) return;
+        btnLastRawTime = now;
+        if (btnPendingSingle) {
+            btnPendingSingle = false;
+            mainH.removeCallbacks(btnSingleRunnable);
+            btnDoubleActionLocked();
+            return;
+        }
+        btnPendingSingle = true;
+        mainH.postDelayed(btnSingleRunnable, BTN_DBL_MS);
+    }
+
+    /**
+     * 侧键双击：画笔在红 / 黑之间切换；若当前是橡皮 / 选择，先切回画笔再切换；
+     * 荧光笔保持原有逻辑（切到上一个荧光色）。
+     */
+    private void btnDoubleActionLocked() {
+        if (tool == TOOL_HL) {
+            String next = Ink.prevPaletteColor(false, hlColor);
+            hlColor = next;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            fireTool();
+            toastLocked("荧光笔颜色 · " + Ink.colorLabel(next));
+            hapticLocked(6);
+            dirty = true;
+            lock.notifyAll();
+            return;
+        }
+        if (tool != TOOL_PEN) setToolLocked(TOOL_PEN);
+        String black = Ink.PEN_COLORS[0];
+        String red = Ink.PEN_COLORS[1];
+        boolean isRed = red.equalsIgnoreCase(penColor);
+        String next = isRed ? black : red;
+        penColor = next;
+        markUnsavedLocked();
+        scheduleSaveLocked();
+        fireTool();
+        toastLocked("画笔颜色 · " + Ink.colorLabel(next));
+        hapticLocked(6);
+        dirty = true;
+        lock.notifyAll();
+    }
+
+    /** 书写途中按住侧键：收尾当前正在写的笔迹并切入「临时橡皮」，从当前笔尖位置开始擦（需持有 lock）。 */
+    private void enterButtonEraseLocked(float sx, float sy, long now) {
+        if (erasing) return;
+        if (live != null && live.n >= 2) {
+            pushHistoryLocked();
+            strokes.add(live);
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            notifyContentLocked();
+        }
+        live = null;
+        closureCand = false;
+        btnTempErase = true;
+        penEraseMode = true;
+        erasing = true;
+        eraseLastWx = toWorldX(sx);
+        eraseLastWy = toWorldY(sy);
+        pendingSnap = Ink.strokesToJsonString(strokes);
+        eraseAtPoint(eraseLastWx, eraseLastWy);
+        hapticLocked(3);
+        dirty = true;
+        lock.notifyAll();
+    }
+
+    /** 侧键单击：在「画笔/荧光笔」与「橡皮」之间切换（需持有 lock）。 */
+    private void toggleEraserFromButtonLocked() {
+        if (tool == TOOL_ERASER) {
+            int back = (lastInkTool == TOOL_HL) ? TOOL_HL : TOOL_PEN;
+            setToolLocked(back);
+            toastLocked("侧键 · " + (back == TOOL_HL ? "荧光笔" : "画笔"));
+        } else {
+            if (tool == TOOL_PEN || tool == TOOL_HL) lastInkTool = tool;
+            setToolLocked(TOOL_ERASER);
+            toastLocked("侧键 · 橡皮");
+        }
+        markUnsavedLocked();
+        scheduleSaveLocked();
+        hapticLocked(6);
+        dirty = true;
+        lock.notifyAll();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasWindowFocus) {
+        super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus) return;
+        synchronized (lock) {
+            boolean dirtyNow = penDown || erasing || btnKeyDown || hoverActive || btnTempErase;
+            penDown = false;
+            penPointerId = -1;
+            erasing = false;
+            btnKeyDown = false;
+            btnTempErase = false;
+            penEraseMode = false;
+            btnConsumed = false;
+            hoverActive = false;
+            hoverBtnState = false;
+            live = null;
+            pendingSnap = null;
+            if (dirtyNow) {
+                dirty = true;
+                lock.notifyAll();
+            }
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        int bsNow = ev.getButtonState();
+        if (bsNow != lastTouchBtnState || (bsNow != 0 && ev.getActionMasked() == MotionEvent.ACTION_DOWN)) {
+            lastTouchBtnState = bsNow;
+            noteBtnSignal("触控 bs" + Integer.toHexString(bsNow) + " tt" + ev.getToolType(0)
+                    + " " + ev.getActionMasked());
+        }
         synchronized (lock) {
             evtCount++;
             int action = ev.getActionMasked();
@@ -670,9 +1182,17 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (isPenType(tt)) {
             if (fCount > 0) cancelFingerGesture();
             requestUnbufferedDispatch(ev);
+            hoverActive = false;
             penDown = true;
             penPointerId = pid;
-            penEraseMode = (tt == MotionEvent.TOOL_TYPE_ERASER) || tool == TOOL_ERASER;
+            boolean btn = btnHeldLocked(ev);
+            if (btn) btnConsumed = true;
+            btnTempErase = btn && tt != MotionEvent.TOOL_TYPE_ERASER && tool != TOOL_ERASER;
+            penEraseMode = (tt == MotionEvent.TOOL_TYPE_ERASER) || tool == TOOL_ERASER || btn;
+            if (btn) {
+                Log.d(TAG, "touch down with button tt=" + tt + " tool=" + tool
+                        + " btnState=" + ev.getButtonState());
+            }
             stylusDown(tt, sx, sy, p, now);
         } else {
             if (penDown) return; // 手掌抑制
@@ -682,6 +1202,28 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     private void stylusDown(int toolType, float sx, float sy, float pRaw, long now) {
         if (penEraseMode) {
+            // 橡皮工具下笔尖双击：直接回到画笔（不把第二下当作擦除）
+            if (tool == TOOL_ERASER) {
+                if (lastEraseDownTime != 0 && now - lastEraseDownTime < Ink.DBL_TAP_MS
+                        && Ink.dist(sx, sy, lastEraseDownSx, lastEraseDownSy) < Ink.DBL_TAP_DP * density) {
+                    lastEraseDownTime = 0;
+                    erasing = false;
+                    pendingSnap = null;
+                    setToolLocked(TOOL_PEN);
+                    markUnsavedLocked();
+                    scheduleSaveLocked();
+                    toastLocked("笔尖双击 · 回到画笔");
+                    hapticLocked(8);
+                    penDown = false;
+                    penPointerId = -1;
+                    dirty = true;
+                    lock.notifyAll();
+                    return;
+                }
+                lastEraseDownTime = now;
+                lastEraseDownSx = sx;
+                lastEraseDownSy = sy;
+            }
             erasing = true;
             eraseLastWx = toWorldX(sx);
             eraseLastWy = toWorldY(sy);
@@ -691,6 +1233,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             return;
         }
         if (tool == TOOL_SELECT) {
+            int handle = handleAtLocked(sx, sy);
+            if (handle >= 0) {
+                lastSelDownTime = 0;
+                beginSelScaleLocked(handle, sx, sy);
+                return;
+            }
             if (lastSelDownTime != 0 && now - lastSelDownTime < Ink.DBL_TAP_MS
                     && Ink.dist(sx, sy, lastSelDownSx, lastSelDownSy) < Ink.DBL_TAP_DP * density) {
                 lastSelDownTime = 0;
@@ -802,17 +1350,39 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void onMove(MotionEvent ev) {
         if (penDown) {
             int pi = ev.findPointerIndex(penPointerId);
-            if (pi >= 0) {
-                int hs = ev.getHistorySize();
-                for (int h = 0; h < hs; h++) {
-                    float p = ev.getHistoricalPressure(pi, h);
-                    if (p <= 0.001f) p = 0.5f;
-                    stylusMoveSample(ev.getHistoricalX(pi, h), ev.getHistoricalY(pi, h), p, ev.getHistoricalEventTime(h));
+            if (pi < 0) return;
+            boolean btn = btnHeldLocked(ev);
+            if (btnTempErase && !btn) {
+                // 侧键松开：结束临时橡皮（本次抬笔前不再书写）
+                btnTempErase = false;
+                if (tool != TOOL_ERASER && erasing) {
+                    erasing = false;
+                    penEraseMode = false;
+                    pendingSnap = null;
+                    notifyContentLocked();
+                    penDown = false;
+                    penPointerId = -1;
+                    dirty = true;
+                    lock.notifyAll();
+                    return;
                 }
-                float p = ev.getPressure(pi);
-                if (p <= 0.001f) p = 0.5f;
-                stylusMoveSample(ev.getX(pi), ev.getY(pi), p, ev.getEventTime());
+                if (tool == TOOL_ERASER) penEraseMode = true;
+            } else if (!btnTempErase && !erasing && btn
+                    && (tool == TOOL_PEN || tool == TOOL_HL)) {
+                // 落笔途中按下侧键：先收笔入栈，再转为临时橡皮
+                btnConsumed = true;
+                enterButtonEraseLocked(ev.getX(pi), ev.getY(pi), ev.getEventTime());
+                Log.d(TAG, "button pressed mid-stroke -> temp eraser");
             }
+            int hs = ev.getHistorySize();
+            for (int h = 0; h < hs; h++) {
+                float p = ev.getHistoricalPressure(pi, h);
+                if (p <= 0.001f) p = 0.5f;
+                stylusMoveSample(ev.getHistoricalX(pi, h), ev.getHistoricalY(pi, h), p, ev.getHistoricalEventTime(h));
+            }
+            float p = ev.getPressure(pi);
+            if (p <= 0.001f) p = 0.5f;
+            stylusMoveSample(ev.getX(pi), ev.getY(pi), p, ev.getEventTime());
         } else {
             int pc = ev.getPointerCount();
             for (int i = 0; i < pc; i++) {
@@ -833,6 +1403,17 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             return;
         }
         if (tool == TOOL_SELECT) {
+            if (selScaleActive) {
+                float asx = selScaleAx * vs + vtx, asy = selScaleAy * vs + vty;
+                float f = Ink.dist(sx, sy, asx, asy) / Math.max(1f, selScaleStartDist);
+                if (f < 0.08f) f = 0.08f;
+                if (f > 20f) f = 20f;
+                if (Math.abs(f - selScaleFactor) > 0.0005f) {
+                    selScaleFactor = f;
+                    applySelScaleLocked(f);
+                }
+                return;
+            }
             if (selDragPending || selDragActive) {
                 if (!selDragActive && Ink.dist(sx, sy, selDownSx, selDownSy) > Ink.SEL_DRAG_DP * density) {
                     selDragActive = true;
@@ -892,12 +1473,31 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void stylusUpLocked(long now) {
         if (erasing) {
             erasing = false;
+            btnTempErase = false;
+            penEraseMode = false;
             pendingSnap = null;
             notifyContentLocked();
             return;
         }
         if (tool == TOOL_SELECT) {
-            if (selDragActive) {
+            if (selScaleActive) {
+                boolean changed = Math.abs(selScaleFactor - 1f) > 0.001f;
+                selScaleActive = false;
+                selScaleCorner = -1;
+                selOrig.clear();
+                selScaleFactor = 1f;
+                if (changed) {
+                    commitPendingHistoryLocked();
+                    markUnsavedLocked();
+                    scheduleSaveLocked();
+                    toastLocked("已缩放选区");
+                } else {
+                    pendingSnap = null;
+                }
+                notifyContentLocked();
+                dirty = true;
+                lock.notifyAll();
+            } else if (selDragActive) {
                 selDragActive = false;
                 selDragPending = false;
                 selOrig.clear();
@@ -915,26 +1515,27 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
             return;
         }
-        boolean wasClosure = closureCand;
+        // 抬笔时结束闭合候补：未保持到触发时间（520ms）就抬笔，说明用户只是照常收笔，
+        // 这一笔必须正常保留入栈，不能因为「曾接近起点」而丢弃。
         closureCand = false;
         if (live != null) {
-            if (live.n >= 1 && !wasClosure) {
+            if (live.n >= 1) {
                 cooldownUntil = now + Ink.CLOSE_COOLDOWN_MS;
                 pushHistoryLocked();
                 strokes.add(live);
                 layersDirty = true;
-                live = null;
                 markUnsavedLocked();
                 scheduleSaveLocked();
                 notifyContentLocked();
-            } else {
-                live = null;
             }
+            live = null;
         }
     }
 
     private void onCancel() {
         if (penDown) {
+            btnTempErase = false;
+            penEraseMode = false;
             if (erasing) {
                 erasing = false;
             }
@@ -945,6 +1546,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             closureCand = false;
             selDragPending = false;
             selDragActive = false;
+            selScaleActive = false;
+            selScaleCorner = -1;
+            selScaleFactor = 1f;
             lassoActive = false;
             selOrig.clear();
             pendingSnap = null;
@@ -1139,11 +1743,91 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void cancelSelInteractionLocked() {
         selDragPending = false;
         selDragActive = false;
+        selScaleActive = false;
+        selScaleCorner = -1;
+        selScaleFactor = 1f;
         selOrig.clear();
         selDx = 0f;
         selDy = 0f;
         lassoActive = false;
     }
+
+    // ----- 选区缩放 -----
+    private void beginSelScaleLocked(int corner, float sx, float sy) {
+        float[] b = new float[4];
+        if (!fillSelBoxScreenLocked(b)) return;
+        float ax, ay;
+        switch (corner) {
+            case 0: ax = b[2]; ay = b[3]; break;  // 左上 → 锚右下
+            case 1: ax = b[0]; ay = b[3]; break;  // 右上 → 锚左下
+            case 2: ax = b[0]; ay = b[1]; break;  // 右下 → 锚左上
+            default: ax = b[2]; ay = b[1]; break; // 左下 → 锚右上
+        }
+        selScaleActive = true;
+        selScaleCorner = corner;
+        selScaleAx = toWorldX(ax);
+        selScaleAy = toWorldY(ay);
+        selScaleDownSx = sx;
+        selScaleDownSy = sy;
+        selScaleStartDist = Math.max(2f * density, Ink.dist(sx, sy, ax, ay));
+        selScaleFactor = 1f;
+        selOrig.clear();
+        for (Ink.Stroke s : strokes) {
+            if (selIds.contains(s.id)) selOrig.put(s.id, s.pts.clone());
+        }
+        selDragPending = false;
+        selDragActive = false;
+        pendingSnap = Ink.strokesToJsonString(strokes);
+        hapticLocked(3);
+    }
+
+    /** 以 (selScaleAx, selScaleAy) 为锚点，把选区内所有点按比例 f 等比缩放。需持有 lock。 */
+    private void applySelScaleLocked(float f) {
+        for (Ink.Stroke s : strokes) {
+            if (!selIds.contains(s.id)) continue;
+            float[] o = selOrig.get(s.id);
+            if (o == null) continue;
+            for (int k = 0; k < s.n; k++) {
+                int i = k * 3;
+                s.pts[i] = selScaleAx + (o[i] - selScaleAx) * f;
+                s.pts[i + 1] = selScaleAy + (o[i + 1] - selScaleAy) * f;
+                s.pts[i + 2] = o[i + 2];
+            }
+            Ink.invalidate(s);
+        }
+        layersDirty = true;
+    }
+
+    /** 以选区包围盒中心为基准等比缩放（供菜单 / 快捷按钮调用，可撤销）。 */
+    public void scaleSelectionBy(float factor) {
+        if (factor <= 0.01f) return;
+        synchronized (lock) {
+            if (selIds.isEmpty()) return;
+            float[] bb = Ink.pointsBBox(strokes, selIds);
+            if (bb == null) return;
+            float cx = (bb[0] + bb[2]) * 0.5f;
+            float cy = (bb[1] + bb[3]) * 0.5f;
+            pushHistoryLocked();
+            for (Ink.Stroke s : strokes) {
+                if (!selIds.contains(s.id)) continue;
+                for (int k = 0; k < s.n; k++) {
+                    int i = k * 3;
+                    s.pts[i] = cx + (s.pts[i] - cx) * factor;
+                    s.pts[i + 1] = cy + (s.pts[i + 1] - cy) * factor;
+                }
+                Ink.invalidate(s);
+            }
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            notifyContentLocked();
+            dirty = true;
+            lock.notifyAll();
+            toastLocked("选区缩放至 " + Math.round(factor * 100f) + "%");
+        }
+        hapticLocked(6);
+    }
+
 
     // =====================================================================
     //  手指：平移 / 缩放 / 双指轻触撤销 / 手掌抑制
@@ -1390,6 +2074,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         selOrig.clear();
         selDragPending = false;
         selDragActive = false;
+        selScaleActive = false;
+        selScaleCorner = -1;
+        selScaleFactor = 1f;
         lassoActive = false;
         live = null;
         closureCand = false;
@@ -1465,6 +2152,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         d.eraserSize = eraserSize;
         d.powerSave = powerSave;
         d.hudVisible = hudVisible;
+        d.paperStyle = paperStyle;
+        d.paperColor = paperColor;
         d.vs = vs;
         d.vtx = vtx;
         d.vty = vty;
@@ -1580,6 +2269,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             eraserSize = Ink.clampSize(n.eraserSize);
             powerSave = n.powerSave;
             hudVisible = n.hudVisible;
+            paperStyle = Ink.clampPaperStyle(n.paperStyle);
+            paperColor = Ink.normPaperColor(n.paperColor);
             if (n.vs > 0f && n.vs >= vsMin && n.vs <= vsMax) {
                 vs = n.vs;
                 vtx = n.vtx;
@@ -1597,10 +2288,26 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             live = null;
             penDown = false;
             penPointerId = -1;
+            penEraseMode = false;
+            btnTempErase = false;
+            btnConsumed = false;
+            btnPendingSingle = false;
+            btnKeyDown = false;
+            btnLastRawTime = 0;
+            hoverBtnState = false;
+            hoverActive = false;
+            lastTouchBtnState = 0;
+            hudKeySig = "—";
+            hudKeyCount = 0;
+            hudBtnSig = "—";
+            hudBtnCount = 0;
+            hudSigSeq++;
+            lastInkTool = (tool == TOOL_HL) ? TOOL_HL : TOOL_PEN;
             erasing = false;
             closureCand = false;
             cooldownUntil = 0;
             pendingSnap = null;
+            mainH.removeCallbacks(btnSingleRunnable);
             cancelSelInteractionLocked();
             resetFingersLocked();
             layersDirty = true;
@@ -1608,6 +2315,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             paperValid = false;
             unsaved = false;
             lastSelDownTime = 0;
+            lastEraseDownTime = 0;
             lastZoomPct = -1;
             lastFitted = !fitted;
             mainH.removeCallbacks(saveRunnable);
@@ -1626,6 +2334,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             cancelSelInteractionLocked();
         }
         tool = t;
+        if (t != TOOL_SELECT) lastSelDownTime = 0;
+        if (t != TOOL_ERASER) lastEraseDownTime = 0;
+        if (t == TOOL_PEN || t == TOOL_HL) lastInkTool = t;
         fireTool();
     }
 
@@ -1721,6 +2432,48 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             hudVisible = on;
             markUnsavedLocked();
             scheduleSaveLocked();
+        }
+    }
+
+    /** 背景样式：0 点阵纸 / 1 横格线 / 2 空白。 */
+    public void setPaperStyle(int style) {
+        int s = Ink.clampPaperStyle(style);
+        synchronized (lock) {
+            if (paperStyle == s) return;
+            paperStyle = s;
+            paperValid = false;
+            dotsValid = false;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            dirty = true;
+            lock.notifyAll();
+        }
+    }
+
+    public int getPaperStyle() {
+        synchronized (lock) {
+            return paperStyle;
+        }
+    }
+
+    /** 背景色（HEX）。 */
+    public void setPaperColor(String hex) {
+        String c = Ink.normPaperColor(hex);
+        synchronized (lock) {
+            if (c.equalsIgnoreCase(paperColor)) return;
+            paperColor = c;
+            paperValid = false;
+            dotsValid = false;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            dirty = true;
+            lock.notifyAll();
+        }
+    }
+
+    public String getPaperColor() {
+        synchronized (lock) {
+            return paperColor;
         }
     }
 
@@ -1904,6 +2657,21 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
+    /** 选区包围盒在当前视图里的屏幕坐标 [l, t, r, b]（含与绘制一致的 5dp 内边距）；无选区返回 false。 */
+    public boolean selScreenRect(float[] out) {
+        synchronized (lock) {
+            if (selIds.isEmpty()) return false;
+            float[] bb = Ink.pointsBBox(strokes, selIds);
+            if (bb == null) return false;
+            float pad = 5f * density;
+            out[0] = bb[0] * vs + vtx - pad;
+            out[1] = bb[1] * vs + vty - pad;
+            out[2] = bb[2] * vs + vtx + pad;
+            out[3] = bb[3] * vs + vty + pad;
+            return true;
+        }
+    }
+
     public void clearSelection() {
         synchronized (lock) {
             if (selIds.isEmpty()) return;
@@ -1999,90 +2767,18 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     // ---------- 导出 ----------
+    /** 导出当前手稿为 SVG 字符串（矢量轮廓 + 端帽 + 纸色/点阵）；无笔迹返回 null。 */
+    public String renderSvg(String title) {
+        synchronized (lock) {
+            if (strokes.isEmpty()) return null;
+            return Ink.buildSvg(strokes, title, paperStyle, paperColor);
+        }
+    }
+
     /** 按笔迹包围盒 + 40 留白裁切，2× 密度渲染，长边 ≤ 3600px。返回 null 表示无笔迹。 */
     public Bitmap renderExport() {
         synchronized (lock) {
-            float[] bb = Ink.contentBBox(strokes);
-            if (bb == null || strokes.isEmpty()) return null;
-            float x0 = bb[0] - Ink.EXPORT_PAD;
-            float y0 = bb[1] - Ink.EXPORT_PAD;
-            float x1 = bb[2] + Ink.EXPORT_PAD;
-            float y1 = bb[3] + Ink.EXPORT_PAD;
-            float bw = Math.max(1f, x1 - x0);
-            float bh = Math.max(1f, y1 - y0);
-            float s = 2f * density;
-            float longEdge = Math.max(bw, bh) * s;
-            if (longEdge > Ink.EXPORT_MAX_PX) s *= Ink.EXPORT_MAX_PX / longEdge;
-            int W = Math.max(1, Math.round(bw * s));
-            int H = Math.max(1, Math.round(bh * s));
-            if ((long) W * H > 16000000L) {
-                float f = (float) Math.sqrt(16000000.0 / ((double) W * H));
-                W = Math.max(1, Math.round(W * f));
-                H = Math.max(1, Math.round(H * f));
-                s *= f;
-            }
-            Bitmap bmp;
-            try {
-                bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
-            } catch (Throwable t) {
-                return null;
-            }
-            Canvas c = new Canvas(bmp);
-            Paint bg = new Paint();
-            bg.setShader(new LinearGradient(0f, 0f, 0f, H,
-                    new int[]{0xFFFAF7EF, 0xFFF6F1E6, 0xFFEFE8DA},
-                    new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(0f, 0f, W, H, bg);
-
-            if (!powerSave) {
-                Paint dp = new Paint(Paint.ANTI_ALIAS_FLAG);
-                dp.setColor(Ink.DOT_COLOR);
-                dp.setStyle(Paint.Style.STROKE);
-                dp.setStrokeCap(Paint.Cap.ROUND);
-                dp.setStrokeWidth(1.15f * s * 2f);
-                int kx0 = (int) Math.ceil(x0 / Ink.DOT_SPACING);
-                int kx1 = (int) Math.floor(x1 / Ink.DOT_SPACING);
-                int ky0 = (int) Math.ceil(y0 / Ink.DOT_SPACING);
-                int ky1 = (int) Math.floor(y1 / Ink.DOT_SPACING);
-                int cnt = Math.max(0, kx1 - kx0 + 1) * Math.max(0, ky1 - ky0 + 1);
-                if (cnt > 0) {
-                    float[] pts = new float[cnt * 2];
-                    int idx = 0;
-                    for (int ky = ky0; ky <= ky1; ky++) {
-                        for (int kx = kx0; kx <= kx1; kx++) {
-                            pts[idx++] = (kx * Ink.DOT_SPACING - x0) * s;
-                            pts[idx++] = (ky * Ink.DOT_SPACING - y0) * s;
-                        }
-                    }
-                    c.drawPoints(pts, 0, idx, dp);
-                }
-            }
-
-            c.save();
-            c.translate(-x0, -y0);
-            c.scale(s, s);
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setStyle(Paint.Style.FILL);
-            // 荧光笔（正片叠底 + 0.52）
-            p.setColor(0xFFFFFFFF);
-            p.setAlpha(Math.round(Ink.HL_ALPHA * 255f));
-            p.setBlendMode(BlendMode.MULTIPLY);
-            for (Ink.Stroke st : strokes) {
-                if (st.type != Ink.TYPE_HL || st.n <= 0) continue;
-                p.setColor(st.color | 0xFF000000);
-                p.setAlpha(Math.round(Ink.HL_ALPHA * 255f));
-                Ink.drawStroke(c, st, p);
-            }
-            // 墨迹
-            p.setBlendMode(BlendMode.SRC_OVER);
-            p.setAlpha(255);
-            for (Ink.Stroke st : strokes) {
-                if (st.type != Ink.TYPE_PEN || st.n <= 0) continue;
-                p.setColor(st.color | 0xFF000000);
-                Ink.drawStroke(c, st, p);
-            }
-            c.restore();
-            return bmp;
+            return Ink.renderExport(strokes, paperStyle, paperColor, density, powerSave);
         }
     }
 

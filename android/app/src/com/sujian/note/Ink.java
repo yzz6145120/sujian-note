@@ -46,9 +46,29 @@ public final class Ink {
     public static final int TYPE_PEN = 0;
     public static final int TYPE_HL = 1;
 
+    // 背景纸：点阵 / 横格线 / 空白 + 背景色
+    public static final int PAPER_DOT = 0;
+    public static final int PAPER_RULED = 1;
+    public static final int PAPER_PLAIN = 2;
+    public static final String PAPER_DEFAULT = "#f6f1e6";
+    /** 常用纸色预设（浅色系，保证墨迹与荧光笔都清晰）。 */
+    public static final String[] PAPER_PRESETS = {
+            "#f6f1e6", "#fbf7ee", "#fffdf8", "#eef4f1",
+            "#faf0ec", "#fbf6de", "#eaf2e3", "#edf2f8"
+    };
+    public static final String[] PAPER_LABELS = {
+            "宣纸", "米白", "纯白", "淡青",
+            "淡粉", "淡黄", "护眼绿", "灰蓝"
+    };
+    public static final float LINE_SPACING = 46f;
+    public static final float LINE_MIN_SCREEN_DP = 9f;
+    public static final int LINE_COLOR_LIGHT = 0x385b5448;
+    public static final int LINE_COLOR_DARK = 0x40ffffff;
+
     // 纸面 / 点阵 / 缩放
     public static final float DOT_SPACING = 28f;
     public static final int DOT_COLOR = 0x33483a26;
+    public static final int DOT_COLOR_DARK = 0x44ffffff;
     public static final float DOT_MIN_SCREEN_DP = 8.5f;
     public static final float DOT_R_MIN = 0.8f;
     public static final float DOT_R_MAX = 1.5f;
@@ -194,6 +214,122 @@ public final class Ink {
         return "#" + h.toLowerCase(Locale.US);
     }
 
+    public static int clampPaperStyle(int s) {
+        if (s == PAPER_RULED) return PAPER_RULED;
+        if (s == PAPER_PLAIN) return PAPER_PLAIN;
+        return PAPER_DOT;
+    }
+
+    /** 背景色字符串归一化：非法值回退为默认宣纸色。 */
+    public static String normPaperColor(String hex) {
+        if (!isValidHex(hex)) return PAPER_DEFAULT;
+        return normalizeHex(hex);
+    }
+
+    /** 背景色 ARGB（不透明）。 */
+    public static int paperArgb(String hex) {
+        return parseColor(normPaperColor(hex)) | 0xFF000000;
+    }
+
+    public static boolean isDarkPaper(int bg) {
+        int r = (bg >> 16) & 0xFF, g = (bg >> 8) & 0xFF, b = bg & 0xFF;
+        double lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+        return lum < 0.46;
+    }
+
+    private static int ch(int v) {
+        return v < 0 ? 0 : (v > 255 ? 255 : v);
+    }
+
+    /** 纸面顶部色（略亮于底色）；默认宣纸保持原有渐变观感。 */
+    public static int paperTopColor(int bg) {
+        if ((bg & 0xFFFFFF) == 0xF6F1E6) return 0xFFFAF7EF;
+        int r = (bg >> 16) & 0xFF, g = (bg >> 8) & 0xFF, b = bg & 0xFF;
+        return 0xFF000000 | (ch(Math.round(r + (255 - r) * 0.36f)) << 16)
+                | (ch(Math.round(g + (255 - g) * 0.36f)) << 8)
+                | ch(Math.round(b + (255 - b) * 0.36f));
+    }
+
+    /** 纸面底部色（略暗于底色）。 */
+    public static int paperBottomColor(int bg) {
+        if ((bg & 0xFFFFFF) == 0xF6F1E6) return 0xFFEFE8DA;
+        int r = (bg >> 16) & 0xFF, g = (bg >> 8) & 0xFF, b = bg & 0xFF;
+        return 0xFF000000 | (ch(Math.round(r * 0.965f)) << 16)
+                | (ch(Math.round(g * 0.965f)) << 8)
+                | ch(Math.round(b * 0.965f));
+    }
+
+    /** 点阵点在当前纸色上的颜色。 */
+    public static int paperDotColor(int bg) {
+        return isDarkPaper(bg) ? DOT_COLOR_DARK : DOT_COLOR;
+    }
+
+    /** 横格线在当前纸色上的颜色。 */
+    public static int paperLineColor(int bg) {
+        return isDarkPaper(bg) ? LINE_COLOR_DARK : LINE_COLOR_LIGHT;
+    }
+
+    public static String argbHex(int argb) {
+        return String.format(Locale.US, "#%06x", argb & 0xFFFFFF);
+    }
+
+    public static String argbHexAlpha(int argb) {
+        return String.format(Locale.US, "#%02x%02x%02x%02x", (argb >>> 24) & 0xFF,
+                (argb >> 16) & 0xFF, (argb >> 8) & 0xFF, argb & 0xFF);
+    }
+
+    public static String hexWithAlpha(int rgb, float alpha) {
+        int a = ch(Math.round(alpha * 255f));
+        return String.format(Locale.US, "#%02x%02x%02x%02x", a,
+                (rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+    }
+
+    /** 颜色中文名（预设与常用扩展色），未知返回大写 HEX。 */
+    public static String colorLabel(String hex) {
+        String h = normalizeHex(hex);
+        if ("#1f1e1b".equals(h)) return "墨黑";
+        if ("#c8432b".equals(h)) return "朱砂";
+        if ("#27486b".equals(h)) return "黛蓝";
+        if ("#ffd84d".equals(h)) return "明黄";
+        if ("#8fe07a".equals(h)) return "嫩绿";
+        if ("#ff9dbb".equals(h)) return "樱粉";
+        return h.toUpperCase(Locale.US);
+    }
+
+    /** 某种笔的完整色板：预设在前，扩展色去重后追加（与工具二级菜单的色板顺序一致）。 */
+    public static String[] palette(boolean pen) {
+        String[] presets = pen ? PEN_COLORS : HL_COLORS;
+        ArrayList<String> out = new ArrayList<>();
+        for (String s : presets) out.add(s);
+        for (String s : EXT_COLORS) {
+            boolean dup = false;
+            for (String e : out) {
+                if (e.equalsIgnoreCase(s)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) out.add(s);
+        }
+        return out.toArray(new String[0]);
+    }
+
+    /** 同一种笔色板里的「上一个颜色」（循环）；当前色不在色板（自定义色）时回到最后一个预设色。 */
+    public static String prevPaletteColor(boolean pen, String cur) {
+        String[] all = palette(pen);
+        String[] presets = pen ? PEN_COLORS : HL_COLORS;
+        String c = cur == null ? "" : cur.trim();
+        int idx = -1;
+        for (int i = 0; i < all.length; i++) {
+            if (all[i].equalsIgnoreCase(c)) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) return presets[presets.length - 1];
+        return all[(idx - 1 + all.length) % all.length];
+    }
+
     // ---------- 宽度公式 ----------
     /** 当前点画笔半径/半宽计算用：返回整宽。 */
     public static float widthAt(int type, int size, float p) {
@@ -219,25 +355,19 @@ public final class Ink {
      * 把点序列构建成变宽多边形路径（世界坐标）。端帽（圆）信息写入 caps[6] = {x0,y0,r0,x1,y1,r1}。
      * 单点笔画：out 为空路径，仅 caps 有值。
      */
-    public static void buildPath(Path out, float[] pts, int n, int type, int size, int tp, float[] caps) {
-        out.rewind();
-        if (n <= 0 || pts == null) {
-            if (caps != null) {
-                for (int i = 0; i < 6; i++) caps[i] = 0f;
-            }
-            return;
-        }
-        float[] w = new float[n];
+    /** 计算每个点的半宽（世界单位，含压感与收锋），写入 out（长度 >= n）。 */
+    public static void halfWidths(float[] pts, int n, int type, int size, int tp, float[] out) {
+        if (n <= 0 || pts == null || out == null) return;
         if (type == TYPE_HL) {
             float hw = HL_W[clampSize(size)] * 0.5f;
-            for (int i = 0; i < n; i++) w[i] = hw;
+            for (int i = 0; i < n; i++) out[i] = hw;
         } else {
             float base = PEN_W[clampSize(size)];
             for (int i = 0; i < n; i++) {
                 float p = pts[i * 3 + 2];
                 if (p < PEN_P_MIN) p = PEN_P_MIN;
                 if (p > 1f) p = 1f;
-                w[i] = base * (0.33f + 1.05f * (float) Math.pow(p, 1.08f)) * 0.5f;
+                out[i] = base * (0.33f + 1.05f * (float) Math.pow(p, 1.08f)) * 0.5f;
             }
             if ((tp & TAPER_ON) != 0 && n > 1) {
                 float[] cum = new float[n];
@@ -261,15 +391,27 @@ public final class Ink {
                             if ((tp & TAPER_END) != 0 && de < taperLen) {
                                 f *= TAPER_LO + (1f - TAPER_LO) * smooth(de / taperLen);
                             }
-                            w[i] *= f;
+                            out[i] *= f;
                         }
                     }
                 }
             }
         }
         for (int i = 0; i < n; i++) {
-            if (w[i] < 0.2f) w[i] = 0.2f;
+            if (out[i] < 0.2f) out[i] = 0.2f;
         }
+    }
+
+    public static void buildPath(Path out, float[] pts, int n, int type, int size, int tp, float[] caps) {
+        out.rewind();
+        if (n <= 0 || pts == null) {
+            if (caps != null) {
+                for (int i = 0; i < 6; i++) caps[i] = 0f;
+            }
+            return;
+        }
+        float[] w = new float[n];
+        halfWidths(pts, n, type, size, tp, w);
         if (caps != null) {
             caps[0] = pts[0];
             caps[1] = pts[1];
@@ -339,6 +481,293 @@ public final class Ink {
         c.drawPath(p, paint);
         c.drawCircle(s.capX0, s.capY0, s.capR0, paint);
         c.drawCircle(s.capX1, s.capY1, s.capR1, paint);
+    }
+
+    // ---------- SVG 矢量导出 ----------
+    private static String svgN(float v) {
+        double r = Math.round(v * 100.0) / 100.0;
+        if (r == Math.rint(r)) return Long.toString((long) r);
+        String s = String.format(Locale.US, "%.2f", r);
+        while (s.endsWith("0")) s = s.substring(0, s.length() - 1);
+        if (s.endsWith(".")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private static String xmlEscape(String s) {
+        if (s == null) return "";
+        StringBuilder b = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '&': b.append("&amp;"); break;
+                case '<': b.append("&lt;"); break;
+                case '>': b.append("&gt;"); break;
+                case '"': b.append("&quot;"); break;
+                case '\'': b.append("&apos;"); break;
+                default: b.append(c);
+            }
+        }
+        return b.toString();
+    }
+
+    /**
+     * 一笔的 SVG path d（世界坐标，变宽多边形轮廓），与 buildPath 几何完全一致。
+     * 单点等无法构成轮廓时返回 null（改用圆点表达）。
+     */
+    public static String svgPathData(float[] pts, int n, int type, int size, int tp) {
+        if (n < 2 || pts == null) return null;
+        float[] w = new float[n];
+        halfWidths(pts, n, type, size, tp, w);
+        float[] lx = new float[n];
+        float[] ly = new float[n];
+        float[] rx = new float[n];
+        float[] ry = new float[n];
+        for (int i = 0; i < n; i++) {
+            float x = pts[i * 3];
+            float y = pts[i * 3 + 1];
+            int i0 = Math.max(0, i - 1);
+            int i1 = Math.min(n - 1, i + 1);
+            float dx = pts[i1 * 3] - pts[i0 * 3];
+            float dy = pts[i1 * 3 + 1] - pts[i0 * 3 + 1];
+            float len = (float) Math.sqrt(dx * dx + dy * dy);
+            if (len < 1e-6f) {
+                dx = 1f;
+                dy = 0f;
+                len = 1f;
+            }
+            float nx = -dy / len;
+            float ny = dx / len;
+            lx[i] = x + nx * w[i];
+            ly[i] = y + ny * w[i];
+            rx[i] = x - nx * w[i];
+            ry[i] = y - ny * w[i];
+        }
+        StringBuilder sb = new StringBuilder(n * 26 + 16);
+        sb.append('M').append(svgN(lx[0])).append(' ').append(svgN(ly[0]));
+        for (int i = 1; i < n; i++) sb.append('L').append(svgN(lx[i])).append(' ').append(svgN(ly[i]));
+        for (int i = n - 1; i >= 0; i--) sb.append('L').append(svgN(rx[i])).append(' ').append(svgN(ry[i]));
+        sb.append('Z');
+        return sb.toString();
+    }
+
+    /** 把一笔写成 SVG 元素（轮廓 path + 两端圆帽；单点笔迹写成 circle）。 */
+    private static void appendSvgStroke(StringBuilder sb, Stroke s) {
+        if (s == null || s.n <= 0 || s.pts == null) return;
+        String col = toHex(s.color);
+        float[] w = new float[s.n];
+        halfWidths(s.pts, s.n, s.type, s.size, s.tp, w);
+        if (s.n == 1) {
+            sb.append("<circle cx=\"").append(svgN(s.pts[0])).append("\" cy=\"").append(svgN(s.pts[1]))
+                    .append("\" r=\"").append(svgN(w[0])).append("\" fill=\"").append(col).append("\"/>\n");
+            return;
+        }
+        String d = svgPathData(s.pts, s.n, s.type, s.size, s.tp);
+        if (d != null) {
+            sb.append("<path d=\"").append(d).append("\" fill=\"").append(col).append("\"/>\n");
+        }
+        sb.append("<circle cx=\"").append(svgN(s.pts[0])).append("\" cy=\"").append(svgN(s.pts[1]))
+                .append("\" r=\"").append(svgN(w[0])).append("\" fill=\"").append(col).append("\"/>\n");
+        int li = (s.n - 1) * 3;
+        sb.append("<circle cx=\"").append(svgN(s.pts[li])).append("\" cy=\"").append(svgN(s.pts[li + 1]))
+                .append("\" r=\"").append(svgN(w[s.n - 1])).append("\" fill=\"").append(col).append("\"/>\n");
+    }
+
+    /**
+     * 把手稿全部笔迹导出为 SVG 字符串。
+     * 矢量：变宽轮廓 + 圆端帽；纸色渐变底 + 点阵图案；荧光笔在下层（正片叠底半透明），墨迹在上层。
+     * 画布为笔迹包围盒 + EXPORT_PAD 留白，viewBox 使 1 单位 = 1 世界单位（可任意缩放不失真）。无笔迹返回 null。
+     */
+    public static String buildSvg(ArrayList<Stroke> strokes, String title) {
+        return buildSvg(strokes, title, PAPER_DOT, PAPER_DEFAULT);
+    }
+
+    /**
+     * 按指定纸面样式（点阵 / 横格线 / 空白）与背景色导出 SVG。
+     */
+    public static String buildSvg(ArrayList<Stroke> strokes, String title, int paperStyle, String paperColor) {
+        if (strokes == null || strokes.isEmpty()) return null;
+        final int style = clampPaperStyle(paperStyle);
+        final int pbg = paperArgb(paperColor);
+        float[] bb = contentBBox(strokes);
+        if (bb == null) return null;
+        float x0 = bb[0] - EXPORT_PAD;
+        float y0 = bb[1] - EXPORT_PAD;
+        float x1 = bb[2] + EXPORT_PAD;
+        float y1 = bb[3] + EXPORT_PAD;
+        float w = Math.max(1f, x1 - x0);
+        float h = Math.max(1f, y1 - y0);
+        int kx0 = (int) Math.ceil(x0 / DOT_SPACING);
+        int kx1 = (int) Math.floor(x1 / DOT_SPACING);
+        int ky0 = (int) Math.ceil(y0 / DOT_SPACING);
+        int ky1 = (int) Math.floor(y1 / DOT_SPACING);
+        boolean hasDots = style == PAPER_DOT && kx1 >= kx0 && ky1 >= ky0;
+        int ly0 = (int) Math.floor(y0 / LINE_SPACING);
+        boolean hasLines = style == PAPER_RULED;
+        StringBuilder sb = new StringBuilder(4096 + strokes.size() * 900);
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"").append(svgN(w))
+                .append("\" height=\"").append(svgN(h)).append("\" viewBox=\"0 0 ")
+                .append(svgN(w)).append(' ').append(svgN(h)).append("\">\n");
+        if (title != null && !title.trim().isEmpty()) {
+            sb.append("<title>").append(xmlEscape(title.trim())).append("</title>\n");
+        }
+        sb.append("<defs>\n");
+        sb.append("<linearGradient id=\"paper\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\">")
+                .append("<stop offset=\"0\" stop-color=\"").append(toHex(paperTopColor(pbg))).append("\"/>")
+                .append("<stop offset=\"0.55\" stop-color=\"").append(toHex(pbg)).append("\"/>")
+                .append("<stop offset=\"1\" stop-color=\"").append(toHex(paperBottomColor(pbg))).append("\"/></linearGradient>\n");
+        if (hasDots) {
+            sb.append("<pattern id=\"dots\" width=\"").append(svgN(DOT_SPACING)).append("\" height=\"")
+                    .append(svgN(DOT_SPACING)).append("\" patternUnits=\"userSpaceOnUse\" x=\"")
+                    .append(svgN(kx0 * DOT_SPACING - DOT_SPACING * 0.5f)).append("\" y=\"")
+                    .append(svgN(ky0 * DOT_SPACING - DOT_SPACING * 0.5f)).append("\">")
+                    .append("<circle cx=\"").append(svgN(DOT_SPACING * 0.5f)).append("\" cy=\"")
+                    .append(svgN(DOT_SPACING * 0.5f))
+                    .append("\" r=\"1.15\" fill=\"#").append(String.format(Locale.US, "%06x", paperDotColor(pbg) & 0xFFFFFF))
+                    .append("\" fill-opacity=\"").append(svgN(((paperDotColor(pbg) >>> 24) & 0xFF) / 255f))
+                    .append("\"/></pattern>\n");
+        }
+        if (hasLines) {
+            int lc = paperLineColor(pbg);
+            sb.append("<pattern id=\"ruled\" width=\"16\" height=\"").append(svgN(LINE_SPACING))
+                    .append("\" patternUnits=\"userSpaceOnUse\" x=\"0\" y=\"").append(svgN(ly0 * LINE_SPACING)).append("\">")
+                    .append("<line x1=\"0\" y1=\"").append(svgN(LINE_SPACING)).append("\" x2=\"16\" y2=\"")
+                    .append(svgN(LINE_SPACING)).append("\" stroke=\"").append(toHex(lc & 0xFFFFFF))
+                    .append("\" stroke-opacity=\"").append(svgN(((lc >>> 24) & 0xFF) / 255f))
+                    .append("\" stroke-width=\"1.2\"/></pattern>\n");
+        }
+        sb.append("</defs>\n");
+        sb.append("<g transform=\"translate(").append(svgN(-x0)).append(' ').append(svgN(-y0)).append(")\">\n");
+        sb.append("<rect x=\"").append(svgN(x0)).append("\" y=\"").append(svgN(y0))
+                .append("\" width=\"").append(svgN(w)).append("\" height=\"").append(svgN(h))
+                .append("\" fill=\"url(#paper)\"/>\n");
+        if (hasDots) {
+            sb.append("<rect x=\"").append(svgN(x0)).append("\" y=\"").append(svgN(y0))
+                    .append("\" width=\"").append(svgN(w)).append("\" height=\"").append(svgN(h))
+                    .append("\" fill=\"url(#dots)\"/>\n");
+        }
+        if (hasLines) {
+            sb.append("<rect x=\"").append(svgN(x0)).append("\" y=\"").append(svgN(y0))
+                    .append("\" width=\"").append(svgN(w)).append("\" height=\"").append(svgN(h))
+                    .append("\" fill=\"url(#ruled)\"/>\n");
+        }
+        // 荧光笔层（先画，正片叠底 + 半透明）
+        sb.append("<g style=\"mix-blend-mode:multiply\" fill-opacity=\"").append(svgN(HL_ALPHA)).append("\">\n");
+        for (Stroke s : strokes) {
+            if (s != null && s.type == TYPE_HL) appendSvgStroke(sb, s);
+        }
+        sb.append("</g>\n");
+        // 墨迹层
+        sb.append("<g>\n");
+        for (Stroke s : strokes) {
+            if (s != null && s.type != TYPE_HL) appendSvgStroke(sb, s);
+        }
+        sb.append("</g>\n");
+        sb.append("</g>\n</svg>\n");
+        return sb.toString();
+    }
+
+    /**
+     * 把手稿渲染成导出位图：按笔迹包围盒 + EXPORT_PAD 裁切，2× density，长边 ≤ EXPORT_MAX_PX。
+     * 背景遵循纸面样式（点阵 / 横格线 / 空白）与背景色。无笔迹返回 null。
+     */
+    public static Bitmap renderExport(ArrayList<Stroke> strokes, int paperStyle, String paperColor,
+                                      float density, boolean powerSave) {
+        if (strokes == null || strokes.isEmpty()) return null;
+        float[] bb = contentBBox(strokes);
+        if (bb == null) return null;
+        float x0 = bb[0] - EXPORT_PAD;
+        float y0 = bb[1] - EXPORT_PAD;
+        float x1 = bb[2] + EXPORT_PAD;
+        float y1 = bb[3] + EXPORT_PAD;
+        float bw = Math.max(1f, x1 - x0);
+        float bh = Math.max(1f, y1 - y0);
+        float s = 2f * density;
+        float longEdge = Math.max(bw, bh) * s;
+        if (longEdge > EXPORT_MAX_PX) s *= EXPORT_MAX_PX / longEdge;
+        int W = Math.max(1, Math.round(bw * s));
+        int H = Math.max(1, Math.round(bh * s));
+        if ((long) W * H > 16000000L) {
+            float f = (float) Math.sqrt(16000000.0 / ((double) W * H));
+            W = Math.max(1, Math.round(W * f));
+            H = Math.max(1, Math.round(H * f));
+            s *= f;
+        }
+        Bitmap bmp;
+        try {
+            bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            return null;
+        }
+        Canvas c = new Canvas(bmp);
+        final int style = clampPaperStyle(paperStyle);
+        final int pbg = paperArgb(paperColor);
+        Paint bg = new Paint();
+        bg.setShader(new LinearGradient(0f, 0f, 0f, H,
+                new int[]{paperTopColor(pbg), pbg, paperBottomColor(pbg)},
+                new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
+        c.drawRect(0f, 0f, W, H, bg);
+
+        if (!powerSave && style == PAPER_DOT) {
+            Paint dp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            dp.setColor(paperDotColor(pbg));
+            dp.setStyle(Paint.Style.STROKE);
+            dp.setStrokeCap(Paint.Cap.ROUND);
+            dp.setStrokeWidth(1.15f * s * 2f);
+            int kx0 = (int) Math.ceil(x0 / DOT_SPACING);
+            int kx1 = (int) Math.floor(x1 / DOT_SPACING);
+            int ky0 = (int) Math.ceil(y0 / DOT_SPACING);
+            int ky1 = (int) Math.floor(y1 / DOT_SPACING);
+            int cnt = Math.max(0, kx1 - kx0 + 1) * Math.max(0, ky1 - ky0 + 1);
+            if (cnt > 0) {
+                float[] pts = new float[cnt * 2];
+                int idx = 0;
+                for (int ky = ky0; ky <= ky1; ky++) {
+                    for (int kx = kx0; kx <= kx1; kx++) {
+                        pts[idx++] = (kx * DOT_SPACING - x0) * s;
+                        pts[idx++] = (ky * DOT_SPACING - y0) * s;
+                    }
+                }
+                c.drawPoints(pts, 0, idx, dp);
+            }
+        } else if (!powerSave && style == PAPER_RULED) {
+            Paint lp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            lp.setColor(paperLineColor(pbg));
+            lp.setStyle(Paint.Style.STROKE);
+            lp.setStrokeWidth(1.05f * s);
+            int ky0 = (int) Math.ceil(y0 / LINE_SPACING);
+            int ky1 = (int) Math.floor(y1 / LINE_SPACING);
+            for (int ky = ky0; ky <= ky1; ky++) {
+                float sy = (ky * LINE_SPACING - y0) * s;
+                c.drawLine(0f, sy, W, sy, lp);
+            }
+        }
+
+        c.save();
+        c.translate(-x0, -y0);
+        c.scale(s, s);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(Paint.Style.FILL);
+        // 荧光笔（正片叠底 + 半透明）
+        p.setColor(0xFFFFFFFF);
+        p.setAlpha(Math.round(HL_ALPHA * 255f));
+        p.setBlendMode(android.graphics.BlendMode.MULTIPLY);
+        for (Stroke st : strokes) {
+            if (st == null || st.type != TYPE_HL || st.n <= 0) continue;
+            p.setColor(st.color | 0xFF000000);
+            p.setAlpha(Math.round(HL_ALPHA * 255f));
+            drawStroke(c, st, p);
+        }
+        // 墨迹
+        p.setBlendMode(android.graphics.BlendMode.SRC_OVER);
+        p.setAlpha(255);
+        for (Stroke st : strokes) {
+            if (st == null || st.type != TYPE_PEN || st.n <= 0) continue;
+            p.setColor(st.color | 0xFF000000);
+            drawStroke(c, st, p);
+        }
+        c.restore();
+        return bmp;
     }
 
     // ---------- 几何 ----------
@@ -627,28 +1056,68 @@ public final class Ink {
      * 把手稿笔迹等比缩放进缩略图；最多放大 2.2 倍。
      */
     public static Bitmap renderThumbnail(List<Stroke> strokes, int w, int h) {
+        return renderThumbnail(strokes, w, h, PAPER_DOT, PAPER_DEFAULT);
+    }
+
+    /** 带纸面样式（点阵 / 横格线 / 空白）与背景色的缩略图。 */
+    public static Bitmap renderThumbnail(List<Stroke> strokes, int w, int h, int paperStyle, String paperColor) {
         Bitmap bmp = Bitmap.createBitmap(Math.max(1, w), Math.max(1, h), Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bmp);
+        int style = clampPaperStyle(paperStyle);
+        int pbg = paperArgb(paperColor);
         Paint bg = new Paint();
         bg.setShader(new LinearGradient(0, 0, 0, h,
-                new int[]{0xFFFDFAF1, 0xFFF6F0E2, 0xFFEFE8DA},
+                new int[]{paperTopColor(pbg), pbg, paperBottomColor(pbg)},
                 new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
         c.drawRect(0, 0, w, h, bg);
         float[] bb = contentBBox(strokes);
+        float sc = 1f, tx = 0f, ty = 0f;
         if (bb != null) {
             float bw = Math.max(1f, bb[2] - bb[0]);
             float bh = Math.max(1f, bb[3] - bb[1]);
             float pad = Math.min(w, h) * 0.08f;
-            float sc = Math.min((w - 2f * pad) / bw, (h - 2f * pad) / bh);
+            sc = Math.min((w - 2f * pad) / bw, (h - 2f * pad) / bh);
             if (sc > 2.2f) sc = 2.2f;
             if (sc < 0.002f) sc = 0.002f;
             float cx = (bb[0] + bb[2]) * 0.5f;
             float cy = (bb[1] + bb[3]) * 0.5f;
+            tx = w * 0.5f - cx * sc;
+            ty = h * 0.5f - cy * sc;
+        }
+        if (style != PAPER_PLAIN) {
+            Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            if (style == PAPER_DOT) {
+                if (DOT_SPACING * sc >= 4f) {
+                    pp.setColor(paperDotColor(pbg));
+                    pp.setStyle(Paint.Style.STROKE);
+                    pp.setStrokeCap(Paint.Cap.ROUND);
+                    pp.setStrokeWidth(1.1f);
+                    float wx0 = (0f - tx) / sc, wx1 = (w - tx) / sc;
+                    float wy0 = (0f - ty) / sc, wy1 = (h - ty) / sc;
+                    for (int ky = (int) Math.ceil(wy0 / DOT_SPACING); ky * DOT_SPACING <= wy1; ky++) {
+                        for (int kx = (int) Math.ceil(wx0 / DOT_SPACING); kx * DOT_SPACING <= wx1; kx++) {
+                            c.drawPoint(kx * DOT_SPACING * sc + tx, ky * DOT_SPACING * sc + ty, pp);
+                        }
+                    }
+                }
+            } else if (style == PAPER_RULED) {
+                pp.setColor(paperLineColor(pbg));
+                pp.setStyle(Paint.Style.STROKE);
+                pp.setStrokeWidth(1f);
+                float wy0 = (0f - ty) / sc, wy1 = (h - ty) / sc;
+                for (int ky = (int) Math.ceil(wy0 / LINE_SPACING); ky * LINE_SPACING <= wy1; ky++) {
+                    float sy = ky * LINE_SPACING * sc + ty;
+                    c.drawLine(0f, sy, w, sy, pp);
+                }
+            }
+        }
+        if (bb != null && strokes != null) {
             c.save();
-            c.translate(w * 0.5f - cx * sc, h * 0.5f - cy * sc);
+            c.translate(tx, ty);
             c.scale(sc, sc);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             for (Stroke s : strokes) {
+                if (s == null) continue;
                 if (s.type == TYPE_HL) {
                     p.setColor(s.color | 0xFF000000);
                     p.setAlpha(Math.round(HL_ALPHA * 255f));

@@ -2,8 +2,11 @@ package com.sujian.note;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
@@ -23,6 +26,7 @@ import android.text.TextWatcher;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -41,11 +45,21 @@ import android.widget.ScrollView;
 import android.widget.Space;
 import android.widget.TextView;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * MainActivity —— 窗口/刷新率、手稿库、编辑器外壳与全部悬浮控件、整合菜单、对话框、导出、快捷键。
@@ -81,8 +95,16 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private FrameLayout root;
     private FrameLayout libraryOverlay;
     private FlowGrid grid;
+    private ScrollView libScroll;
     private TextView libCount;
     private LinearLayout emptyGuide;
+    // 手稿库批量管理
+    private LinearLayout libTopNormal;
+    private TextView libDoneBtn;
+    private LinearLayout libBatchBar;
+    private boolean libSelectMode = false;
+    private final LinkedHashSet<String> libSel = new LinkedHashSet<>();
+    private static final int REQ_IMPORT = 4201;
 
     // 编辑器外壳
     private FrameLayout chrome;
@@ -96,11 +118,28 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private LinearLayout emptyHint;
     private LinearLayout hudPanel;
     private TextView hudPenVal, hudTouchVal, hudEvtTv, hudFpsTv, hudHzTv;
+    private TextView hudKeyTv, hudKeySubTv, hudBtnTv, hudBtnSubTv;
     private SparkView sparkPen, sparkTouch;
     private Ui.Bar barPen, barTouch;
     private FrameLayout handle;
     private TextView toastTv;
     private Runnable toastHideRun;
+
+    // 工具二级菜单（点顶部工具键弹出）
+    private View toolPopupScrim;
+    private LinearLayout toolPopupBox;
+    private boolean toolPopupOpen = false;
+    private int toolPopupFor = -1;
+
+    // 选区快捷操作条（贴在选区包围盒旁边）
+    private LinearLayout selBar;
+    private final float[] selRectScratch = new float[4];
+    private final Runnable selBarTick = new Runnable() {
+        @Override
+        public void run() {
+            updateSelectionBar();
+        }
+    };
 
     // 菜单
     private FrameLayout menuScrim;
@@ -148,17 +187,70 @@ public class MainActivity extends Activity implements NoteView.Listener {
         store = new NoteStore(this);
         store.migrateLegacy(this);
         buildRoot();
+        applyResponsiveLayout();
+        applyImmersive();
         showLibrary();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        d = getResources().getDisplayMetrics().density;
+        if (menuOpen) closeMenu(false);
+        closeToolPopup(false);
+        applyResponsiveLayout();
+        applyImmersive();
+    }
+
+    /** 当前屏幕宽度的 dp 值。 */
+    private float screenWidthDp() {
+        return getResources().getDisplayMetrics().widthPixels / d;
+    }
+
+    private float menuWidthDp() {
+        return Math.min(294f, Math.max(240f, screenWidthDp() - 40f));
+    }
+
+    private float popupWidthDp() {
+        return Math.min(480f, Math.max(260f, screenWidthDp() - 24f));
+    }
+
+    /** 横竖屏切换 / 启动后：按当前屏幕宽度收紧顶栏标题、工具弹层、右侧菜单宽度并重排手稿库。 */
+    private void applyResponsiveLayout() {
+        int sdp = Math.round(screenWidthDp());
+        if (titleTv != null) {
+            titleTv.setMaxWidth(Ui.dpi(this, Math.min(200f, Math.max(90f, sdp * 0.22f))));
+        }
+        if (toolPopupBox != null) {
+            ViewGroup.LayoutParams lp = toolPopupBox.getLayoutParams();
+            int w = Ui.dpi(this, popupWidthDp());
+            if (lp.width != w) {
+                lp.width = w;
+                toolPopupBox.setLayoutParams(lp);
+            }
+        }
+        if (menuPanel != null) {
+            ViewGroup.LayoutParams lp = menuPanel.getLayoutParams();
+            int w = Ui.dpi(this, menuWidthDp());
+            if (lp.width != w) {
+                lp.width = w;
+                menuPanel.setLayoutParams(lp);
+            }
+        }
+        if (!inEditor && libScroll != null) refreshLibrary();
+        if (inEditor) updateSelectionBar();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         applyImmersive();
+        if (inEditor) updateSelectionBar();
     }
 
     @Override
     protected void onPause() {
+        ui.removeCallbacks(selBarTick);
         if (inEditor && nv != null) nv.flushSave();
         super.onPause();
     }
@@ -184,27 +276,30 @@ public class MainActivity extends Activity implements NoteView.Listener {
         WindowManager.LayoutParams lp = w.getAttributes();
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         w.setAttributes(lp);
-        applyImmersive();
     }
 
     @SuppressWarnings("deprecation")
     private void applyImmersive() {
-        Window w = getWindow();
-        if (Build.VERSION.SDK_INT >= 30) {
-            w.setDecorFitsSystemWindows(false);
-            WindowInsetsController c = w.getInsetsController();
-            if (c != null) {
-                c.hide(WindowInsets.Type.systemBars());
-                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            if (Build.VERSION.SDK_INT >= 30) {
+                w.setDecorFitsSystemWindows(false);
+                WindowInsetsController c = w.getInsetsController();
+                if (c != null) {
+                    c.hide(WindowInsets.Type.systemBars());
+                    c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+            } else {
+                View decor = w.getDecorView();
+                decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
             }
-        } else {
-            View decor = w.getDecorView();
-            decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -296,10 +391,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     private FrameLayout.LayoutParams menuLp() {
-        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(Ui.dpi(this, 294f), ViewGroup.LayoutParams.MATCH_PARENT);
-        plp.topMargin = Ui.dpi(this, 10f);
-        plp.bottomMargin = Ui.dpi(this, 10f);
-        plp.rightMargin = Ui.dpi(this, 10f);
+        // 右侧「功能」面板贴紧屏幕右上角（无外边距）；竖屏时按屏宽收紧
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(Ui.dpi(this, menuWidthDp()), ViewGroup.LayoutParams.MATCH_PARENT);
         plp.gravity = Gravity.END;
         return plp;
     }
@@ -321,14 +414,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
         FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         root.addView(libraryOverlay, llp);
 
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        sv.setClipToPadding(false);
-        sv.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 100f), Ui.dpi(this, 24f), Ui.dpi(this, 36f));
-        libraryOverlay.addView(sv, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        libScroll = new ScrollView(this);
+        libScroll.setVerticalScrollBarEnabled(false);
+        libScroll.setClipToPadding(false);
+        libScroll.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 100f), Ui.dpi(this, 24f), Ui.dpi(this, 36f));
+        libraryOverlay.addView(libScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         grid = new FlowGrid(this, Ui.dp(this, 14f), Ui.dpi(this, 196f));
-        sv.addView(grid, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        libScroll.addView(grid, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 头部
         LinearLayout hl = new LinearLayout(this);
@@ -352,28 +445,59 @@ public class MainActivity extends Activity implements NoteView.Listener {
         clp.topMargin = Ui.dpi(this, 4f);
         hl.addView(libCount, clp);
 
-        // ＋ 新建手稿
-        LinearLayout nb = new LinearLayout(this);
-        nb.setOrientation(LinearLayout.HORIZONTAL);
-        nb.setGravity(Gravity.CENTER);
-        nb.setBackground(Ui.accent(this));
-        nb.setPadding(Ui.dpi(this, 18f), 0, Ui.dpi(this, 18f), 0);
-        TextView nbt = new TextView(this);
-        nbt.setText("＋ 新建手稿");
-        nbt.setTextSize(13f);
-        nbt.setTypeface(Ui.medium());
-        nbt.setTextColor(Color.WHITE);
-        nb.addView(nbt);
-        nb.setOnClickListener(new View.OnClickListener() {
+        // 右上角：导入 / 选择 / ＋ 新建手稿（批量模式下隐藏，改为「完成」）
+        libTopNormal = new LinearLayout(this);
+        libTopNormal.setOrientation(LinearLayout.HORIZONTAL);
+        libTopNormal.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView impBtn = libPill("导入", false, new Runnable() {
             @Override
-            public void onClick(View v) {
+            public void run() {
+                pickImportFiles();
+            }
+        });
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 40f));
+        ilp.rightMargin = Ui.dpi(this, 10f);
+        libTopNormal.addView(impBtn, ilp);
+
+        TextView selBtn = libPill("选择", false, new Runnable() {
+            @Override
+            public void run() {
+                if (store.list().isEmpty()) {
+                    toast("还没有手稿可供选择");
+                    return;
+                }
+                enterLibSelect(null);
+            }
+        });
+        LinearLayout.LayoutParams slp2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 40f));
+        slp2.rightMargin = Ui.dpi(this, 10f);
+        libTopNormal.addView(selBtn, slp2);
+
+        TextView nbt = libPill("＋ 新建手稿", true, new Runnable() {
+            @Override
+            public void run() {
                 createNote();
             }
         });
-        FrameLayout.LayoutParams nblp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 40f), Gravity.END);
+        libTopNormal.addView(nbt, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 40f)));
+
+        FrameLayout.LayoutParams nblp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
         nblp.topMargin = Ui.dpi(this, 22f);
         nblp.rightMargin = Ui.dpi(this, 28f);
-        libraryOverlay.addView(nb, nblp);
+        libraryOverlay.addView(libTopNormal, nblp);
+
+        libDoneBtn = libPill("完成", true, new Runnable() {
+            @Override
+            public void run() {
+                exitLibSelect();
+            }
+        });
+        FrameLayout.LayoutParams dblp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 40f), Gravity.TOP | Gravity.END);
+        dblp.topMargin = Ui.dpi(this, 22f);
+        dblp.rightMargin = Ui.dpi(this, 28f);
+        libraryOverlay.addView(libDoneBtn, dblp);
+        libDoneBtn.setVisibility(View.GONE);
 
         // 空库引导
         emptyGuide = new LinearLayout(this);
@@ -415,6 +539,39 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
         });
         emptyGuide.setVisibility(View.GONE);
+
+        // 底部批量操作条：全选 / 无损导出 / 复制 / 删除 / 取消
+        libBatchBar = new LinearLayout(this);
+        libBatchBar.setOrientation(LinearLayout.HORIZONTAL);
+        libBatchBar.setGravity(Gravity.CENTER_VERTICAL);
+        libBatchBar.setBackground(Ui.glass(this, 22f));
+        libBatchBar.setPadding(Ui.dpi(this, 6f), Ui.dpi(this, 4f), Ui.dpi(this, 6f), Ui.dpi(this, 4f));
+        libBatchBar.setElevation(14f * d);
+        libBatchBar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams bblp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bblp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        bblp.bottomMargin = Ui.dpi(this, 22f);
+        libraryOverlay.addView(libBatchBar, bblp);
+    }
+
+    private TextView libPill(String label, boolean primary, final Runnable onClick) {
+        TextView b = new TextView(this);
+        b.setText(label);
+        b.setTextSize(13f);
+        b.setTypeface(Ui.medium());
+        b.setTextColor(primary ? Color.WHITE : Ui.TEXT_MAIN);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dpi(this, 18f), 0, Ui.dpi(this, 18f), 0);
+        b.setBackground(primary ? Ui.accent(this)
+                : Ui.rrStroke(0x14FFFFFF, 999f * d, 0x33FFFFFF, 1f * d));
+        b.setClickable(true);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onClick.run();
+            }
+        });
+        return b;
     }
 
     private void showLibrary() {
@@ -431,7 +588,26 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     private void refreshLibrary() {
         List<NoteStore.Meta> list = store.list();
-        libCount.setText(list.size() + " 份手稿 · 本地保存");
+        if (libSelectMode) {
+            Set<String> valid = new HashSet<>();
+            for (NoteStore.Meta m : list) valid.add(m.id);
+            libSel.retainAll(valid);
+            if (list.isEmpty()) {
+                libSelectMode = false;
+                libSel.clear();
+            }
+        }
+        if (libCount != null) {
+            libCount.setText(libSelectMode
+                    ? ("已选 " + libSel.size() + " / " + list.size() + " 份 · 批量管理")
+                    : (list.size() + " 份手稿 · 本地保存"));
+        }
+        if (libTopNormal != null) libTopNormal.setVisibility(libSelectMode ? View.GONE : View.VISIBLE);
+        if (libDoneBtn != null) libDoneBtn.setVisibility(libSelectMode ? View.VISIBLE : View.GONE);
+        if (libBatchBar != null) libBatchBar.setVisibility(libSelectMode && !list.isEmpty() ? View.VISIBLE : View.GONE);
+        if (libScroll != null) libScroll.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 100f),
+                Ui.dpi(this, 24f), libSelectMode ? Ui.dpi(this, 104f) : Ui.dpi(this, 36f));
+        if (libSelectMode) rebuildLibBatchBar();
         grid.removeAllViews();
         if (list.isEmpty()) {
             grid.setVisibility(View.GONE);
@@ -451,11 +627,138 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }
     }
 
+    // =====================================================================
+    //  手稿库批量管理
+    // =====================================================================
+    private void enterLibSelect(String initialId) {
+        libSelectMode = true;
+        libSel.clear();
+        if (initialId != null) libSel.add(initialId);
+        refreshLibrary();
+    }
+
+    private void exitLibSelect() {
+        if (!libSelectMode) return;
+        libSelectMode = false;
+        libSel.clear();
+        refreshLibrary();
+    }
+
+    private void toggleLibSelected(String id) {
+        if (libSel.contains(id)) libSel.remove(id);
+        else libSel.add(id);
+        refreshLibrary();
+    }
+
+    private void rebuildLibBatchBar() {
+        if (libBatchBar == null) return;
+        libBatchBar.removeAllViews();
+        final List<NoteStore.Meta> list = store.list();
+        final boolean all = !list.isEmpty() && libSel.size() >= list.size();
+        libBatchBar.addView(selAction(R.drawable.ic_check, all ? "取消全选" : "全选", new Runnable() {
+            @Override
+            public void run() {
+                if (all) {
+                    libSel.clear();
+                } else {
+                    for (NoteStore.Meta m : list) libSel.add(m.id);
+                }
+                refreshLibrary();
+            }
+        }));
+        libBatchBar.addView(selDivider());
+        libBatchBar.addView(selAction(R.drawable.ic_download, "无损导出", new Runnable() {
+            @Override
+            public void run() {
+                batchExportSelected();
+            }
+        }));
+        libBatchBar.addView(selAction(R.drawable.ic_download, "SVG", new Runnable() {
+            @Override
+            public void run() {
+                batchExportSvgSelected();
+            }
+        }));
+        libBatchBar.addView(selAction(R.drawable.ic_copy, "复制", new Runnable() {
+            @Override
+            public void run() {
+                batchDuplicateSelected();
+            }
+        }));
+        libBatchBar.addView(selAction(R.drawable.ic_trash, "删除", new Runnable() {
+            @Override
+            public void run() {
+                batchDeleteSelected();
+            }
+        }));
+        libBatchBar.addView(selDivider());
+        libBatchBar.addView(selAction(R.drawable.ic_close, "取消", new Runnable() {
+            @Override
+            public void run() {
+                exitLibSelect();
+            }
+        }));
+    }
+
+    private void batchDuplicateSelected() {
+        if (libSel.isEmpty()) {
+            toast("请先选择手稿");
+            return;
+        }
+        ArrayList<String> ids = new ArrayList<>(libSel);
+        int n = 0;
+        for (String id : ids) {
+            if (store.duplicate(id) != null) n++;
+        }
+        libSelectMode = false;
+        libSel.clear();
+        refreshLibrary();
+        toast(n > 0 ? "已批量复制 " + n + " 份手稿" : "复制失败");
+    }
+
+    private void batchDeleteSelected() {
+        if (libSel.isEmpty()) {
+            toast("请先选择手稿");
+            return;
+        }
+        final ArrayList<String> ids = new ArrayList<>(libSel);
+        final int n = ids.size();
+        showConfirm("批量删除手稿", "选中的 " + n + " 份手稿将被永久删除，无法恢复。", "删除", true, new Runnable() {
+            @Override
+            public void run() {
+                for (String id : ids) store.delete(id);
+                libSelectMode = false;
+                libSel.clear();
+                refreshLibrary();
+                toast("已批量删除 " + n + " 份手稿");
+            }
+        });
+    }
+
+    private void batchExportSelected() {
+        if (libSel.isEmpty()) {
+            toast("请先选择手稿");
+            return;
+        }
+        exportNotesLossless(new ArrayList<>(libSel), false);
+    }
+
+    private void batchExportSvgSelected() {
+        if (libSel.isEmpty()) {
+            toast("请先选择手稿");
+            return;
+        }
+        exportNotesSvg(new ArrayList<>(libSel), false);
+    }
+
     private View makeCard(final NoteStore.Meta m, int cardWpx) {
+        final boolean selected = libSelectMode && libSel.contains(m.id);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setLayoutParams(new ViewGroup.LayoutParams(cardWpx, ViewGroup.LayoutParams.WRAP_CONTENT));
-        card.setBackground(Ui.grad(0xFFFFFDF8, 0xFFF0EADE, 18f * d, 0x1F1F1E1B, 1f * d));
+        card.setBackground(selected
+                ? Ui.grad(0xFFFFFDF8, 0xFFFFE8E1, 18f * d, 0xFFF06A4A, 2.4f * d)
+                : Ui.grad(0xFFFFFDF8, 0xFFF0EADE, 18f * d, 0x1F1F1E1B, 1f * d));
         card.setClipToOutline(true);
         card.setElevation(2f * d);
 
@@ -507,9 +810,26 @@ public class MainActivity extends Activity implements NoteView.Listener {
         more.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showCardActions(m);
+                if (libSelectMode) toggleLibSelected(m.id);
+                else showCardActions(m);
             }
         });
+        if (libSelectMode) {
+            more.setVisibility(View.GONE);
+            FrameLayout badge = new FrameLayout(this);
+            if (selected) {
+                badge.setBackground(Ui.accent(this));
+                ImageView ck = new ImageView(this);
+                ck.setImageDrawable(Ui.icon(this, R.drawable.ic_check, Color.WHITE));
+                badge.addView(ck, new FrameLayout.LayoutParams(Ui.dpi(this, 15f), Ui.dpi(this, 15f), Gravity.CENTER));
+            } else {
+                badge.setBackground(Ui.oval(0x661F1E1B, 0xCCFFFFFF, 1.5f * d));
+            }
+            FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(Ui.dpi(this, 26f), Ui.dpi(this, 26f), Gravity.TOP | Gravity.START);
+            blp.topMargin = Ui.dpi(this, 8f);
+            blp.leftMargin = Ui.dpi(this, 8f);
+            thumb.addView(badge, blp);
+        }
 
         TextView tt = new TextView(this);
         tt.setText(m.title);
@@ -531,13 +851,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
         card.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                openEditor(m.id);
+                if (libSelectMode) toggleLibSelected(m.id);
+                else openEditor(m.id);
             }
         });
         card.setOnLongClickListener(new View.OnLongClickListener() {
             @Override
             public boolean onLongClick(View v) {
-                showCardActions(m);
+                if (libSelectMode) toggleLibSelected(m.id);
+                else enterLibSelect(m.id);
                 return true;
             }
         });
@@ -591,6 +913,34 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toast(r == null ? "复制失败" : "已复制为「" + r.title + "」");
             }
         }));
+        box.addView(actionRow(R.drawable.ic_download, 0xFFF6F1E6, "无损导出（可导入）", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                exportNotesLossless(Collections.singletonList(m.id), true);
+            }
+        }));
+        box.addView(actionRow(R.drawable.ic_download, 0xFFF6F1E6, "导出 SVG（矢量）", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                exportNotesSvg(Collections.singletonList(m.id), true);
+            }
+        }));
+        box.addView(actionRow(R.drawable.ic_share, 0xFFF6F1E6, "分享 PNG 到微信", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                shareNotePng(m.id);
+            }
+        }));
+        box.addView(actionRow(R.drawable.ic_share, 0xFFF6F1E6, "分享 SVG 到微信", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                shareNoteSvg(m.id);
+            }
+        }));
         box.addView(actionRow(R.drawable.ic_trash, 0xFFE0563F, "删除", new Runnable() {
             @Override
             public void run() {
@@ -627,6 +977,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         inEditor = true;
         hiddenMode = false;
         menuOpen = false;
+        closeToolPopup(false);
         menuScrim.setVisibility(View.GONE);
         menuPanel.setVisibility(View.GONE);
         libraryOverlay.setVisibility(View.GONE);
@@ -640,6 +991,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private void exitEditor() {
         if (!inEditor) return;
         if (menuOpen) closeMenu(false);
+        closeToolPopup(false);
         if (hiddenMode) hiddenMode = false;
         nv.flushSave();
         inEditor = false;
@@ -677,6 +1029,19 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     private void buildChrome() {
         chrome = new FrameLayout(this);
+
+        // 工具二级菜单的透明遮罩：放在最底层，点空白处关闭，不影响顶栏/工具坞/弹层本身
+        toolPopupScrim = new View(this);
+        toolPopupScrim.setBackgroundColor(0x1A000000);
+        toolPopupScrim.setClickable(true);
+        toolPopupScrim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                closeToolPopup(false);
+            }
+        });
+        toolPopupScrim.setVisibility(View.GONE);
+        chrome.addView(toolPopupScrim, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---------- 顶栏 ----------
         topBar = new LinearLayout(this);
@@ -809,8 +1174,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
             dock.addView(b);
         }
         FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        dlp.bottomMargin = Ui.dpi(this, 14f);
+        dlp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        dlp.topMargin = Ui.dpi(this, 10f);
         chrome.addView(dock, dlp);
 
         // ---------- 左下缩放胶囊 ----------
@@ -877,6 +1242,185 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
         });
         handle.setVisibility(View.GONE);
+
+        // ---------- 选区快捷操作条（跟随选区包围盒，出现在选区旁） ----------
+        selBar = new LinearLayout(this);
+        selBar.setOrientation(LinearLayout.HORIZONTAL);
+        selBar.setGravity(Gravity.CENTER_VERTICAL);
+        selBar.setBackground(Ui.glass(this, 22f));
+        selBar.setPadding(Ui.dpi(this, 6f), Ui.dpi(this, 4f), Ui.dpi(this, 6f), Ui.dpi(this, 4f));
+        selBar.setElevation(12f * d);
+        selBar.setVisibility(View.GONE);
+        FrameLayout.LayoutParams sblp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sblp.gravity = Gravity.TOP | Gravity.START;
+        chrome.addView(selBar, sblp);
+
+        // ---------- 工具二级菜单（紧贴顶部工具坞下方，屏幕最上方） ----------
+        toolPopupBox = new LinearLayout(this);
+        toolPopupBox.setOrientation(LinearLayout.VERTICAL);
+        toolPopupBox.setBackground(Ui.glass(this, 18f));
+        toolPopupBox.setPadding(Ui.dpi(this, 14f), Ui.dpi(this, 10f), Ui.dpi(this, 14f), Ui.dpi(this, 12f));
+        toolPopupBox.setElevation(12f * d);
+        FrameLayout.LayoutParams tplp = new FrameLayout.LayoutParams(Ui.dpi(this, popupWidthDp()), ViewGroup.LayoutParams.WRAP_CONTENT);
+        tplp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+        tplp.topMargin = Ui.dpi(this, 66f);
+        chrome.addView(toolPopupBox, tplp);
+        toolPopupBox.setVisibility(View.GONE);
+    }
+
+    // =====================================================================
+    //  选区快捷操作条：预设改色 / 复制 / 删除 / 取消
+    // =====================================================================
+    private void rebuildSelBar() {
+        if (selBar == null || nv == null) return;
+        selBar.removeAllViews();
+        if (nv.selectedCount() <= 0) return;
+        boolean hasPen = nv.selectionHasPen();
+        boolean hasHl = nv.selectionHasHl();
+        if (hasPen) {
+            for (final String hex : Ink.PEN_COLORS) {
+                selBar.addView(miniSwatch(hex, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.recolorSelection(hex, true, false);
+                    }
+                }));
+            }
+        }
+        if (hasHl) {
+            if (hasPen) selBar.addView(selDivider());
+            for (final String hex : Ink.HL_COLORS) {
+                selBar.addView(miniSwatch(hex, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.recolorSelection(hex, false, true);
+                    }
+                }));
+            }
+        }
+        selBar.addView(selDivider());
+        selBar.addView(selAction(R.drawable.ic_copy, "复制", new Runnable() {
+            @Override
+            public void run() {
+                nv.duplicateSelection();
+            }
+        }));
+        selBar.addView(selAction(R.drawable.ic_trash, "删除", new Runnable() {
+            @Override
+            public void run() {
+                nv.deleteSelection();
+            }
+        }));
+        selBar.addView(iconButton(R.drawable.ic_close, Ui.TEXT_SUB, 30f, 15f, new Runnable() {
+            @Override
+            public void run() {
+                nv.clearSelection();
+            }
+        }));
+    }
+
+    private View miniSwatch(final String hex, final Runnable onClick) {
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(Ui.dpi(this, 30f), Ui.dpi(this, 36f)));
+        View dot = new View(this);
+        int c = Ink.parseColor(hex) | 0xFF000000;
+        dot.setBackground(Ui.oval(c, 0x66FFFFFF, 1.2f * d));
+        wrap.addView(dot, new FrameLayout.LayoutParams(Ui.dpi(this, 20f), Ui.dpi(this, 20f), Gravity.CENTER));
+        wrap.setClickable(true);
+        wrap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onClick.run();
+            }
+        });
+        return wrap;
+    }
+
+    private View selDivider() {
+        View v = new View(this);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Ui.dpi(this, 1f), Ui.dpi(this, 20f));
+        lp.leftMargin = Ui.dpi(this, 4f);
+        lp.rightMargin = Ui.dpi(this, 4f);
+        v.setLayoutParams(lp);
+        v.setBackgroundColor(0x33FFFFFF);
+        return v;
+    }
+
+    private View selAction(int iconRes, String label, final Runnable onClick) {
+        LinearLayout item = new LinearLayout(this);
+        item.setOrientation(LinearLayout.HORIZONTAL);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setPadding(Ui.dpi(this, 6f), 0, Ui.dpi(this, 8f), 0);
+        ImageView iv = iconView(iconRes, Ui.TEXT_MAIN, 16f);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(Ui.dpi(this, 16f), Ui.dpi(this, 16f));
+        ilp.rightMargin = Ui.dpi(this, 4f);
+        item.addView(iv, ilp);
+        TextView tv = text(label, 11.5f, Ui.TEXT_MAIN);
+        tv.setTypeface(Ui.medium());
+        item.addView(tv);
+        item.setClickable(true);
+        item.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onClick.run();
+            }
+        });
+        return item;
+    }
+
+    /** 每 50ms 跟随选区包围盒重排快捷条；无选区/隐藏界面时自动隐藏并停表。 */
+    private void updateSelectionBar() {
+        if (selBar == null || nv == null) return;
+        ui.removeCallbacks(selBarTick);
+        if (!inEditor || hiddenMode || toolPopupOpen || nv.selectedCount() <= 0 || !nv.selScreenRect(selRectScratch)) {
+            if (selBar.getVisibility() == View.VISIBLE) selBar.setVisibility(View.GONE);
+            return;
+        }
+        int rw = root.getWidth(), rh = root.getHeight();
+        if (rw <= 0 || rh <= 0) {
+            ui.postDelayed(selBarTick, 60L);
+            return;
+        }
+        float l = selRectScratch[0], t = selRectScratch[1], r = selRectScratch[2], b = selRectScratch[3];
+        if (r < 0 || l > rw || b < 0 || t > rh) {
+            if (selBar.getVisibility() == View.VISIBLE) selBar.setVisibility(View.GONE);
+            return;
+        }
+        if (selBar.getVisibility() != View.VISIBLE) {
+            rebuildSelBar();
+            selBar.setVisibility(View.VISIBLE);
+        }
+        int bw = selBar.getMeasuredWidth(), bh = selBar.getMeasuredHeight();
+        if (bw <= 0 || bh <= 0) {
+            int ws = View.MeasureSpec.makeMeasureSpec(rw, View.MeasureSpec.AT_MOST);
+            int hs = View.MeasureSpec.makeMeasureSpec(rh, View.MeasureSpec.AT_MOST);
+            selBar.measure(ws, hs);
+            bw = selBar.getMeasuredWidth();
+            bh = selBar.getMeasuredHeight();
+        }
+        if (bw <= 0 || bh <= 0) {
+            ui.postDelayed(selBarTick, 60L);
+            return;
+        }
+        int margin = Ui.dpi(this, 12f);
+        int safeTop = Ui.dpi(this, 60f);
+        int gap = Ui.dpi(this, 10f);
+        int left = Math.round((l + r) * 0.5f - bw * 0.5f);
+        if (left < margin) left = margin;
+        if (left > rw - bw - margin) left = rw - bw - margin;
+        if (left < 0) left = 0;
+        int top = Math.round(t) - bh - gap;
+        if (top < safeTop) top = Math.round(b) + gap;
+        if (top < safeTop) top = safeTop;
+        if (top > rh - bh - margin) top = rh - bh - margin;
+        if (top < 0) top = 0;
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) selBar.getLayoutParams();
+        if (lp.leftMargin != left || lp.topMargin != top) {
+            lp.leftMargin = left;
+            lp.topMargin = top;
+            selBar.setLayoutParams(lp);
+        }
+        ui.postDelayed(selBarTick, 50L);
     }
 
     private FrameLayout wrapIcon(ImageView iv, float boxDp, final Runnable onClick) {
@@ -961,6 +1505,50 @@ public class MainActivity extends Activity implements NoteView.Listener {
         slp2.topMargin = Ui.dpi(this, 4f);
         hudPanel.addView(sparkTouch, slp2);
 
+        // 按键 KEY（任意到达 Activity 的 KeyEvent）
+        LinearLayout rk = new LinearLayout(this);
+        rk.setOrientation(LinearLayout.HORIZONTAL);
+        rk.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rklp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rklp.topMargin = Ui.dpi(this, 8f);
+        hudPanel.addView(rk, rklp);
+        TextView lk = text("按键 KEY", 9.5f, Ui.TEXT_SUB);
+        lk.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rk.addView(lk);
+        hudKeyTv = text("—", 10.5f, Ui.TEXT_MAIN);
+        hudKeyTv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        hudKeyTv.setGravity(Gravity.END);
+        hudKeyTv.setMaxLines(1);
+        hudKeyTv.setEllipsize(TextUtils.TruncateAt.END);
+        hudKeyTv.setMaxWidth(Ui.dpi(this, 126f));
+        rk.addView(hudKeyTv);
+        hudKeySubTv = text("共 0 次", 8.5f, 0xFF8A857A);
+        LinearLayout.LayoutParams kslp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        kslp.topMargin = Ui.dpi(this, 1f);
+        hudPanel.addView(hudKeySubTv, kslp);
+
+        // 侧键 BTN（MotionEvent buttonState / hover 按键 / 笔橡皮）
+        LinearLayout rb = new LinearLayout(this);
+        rb.setOrientation(LinearLayout.HORIZONTAL);
+        rb.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rblp.topMargin = Ui.dpi(this, 6f);
+        hudPanel.addView(rb, rblp);
+        TextView lb = text("侧键 BTN", 9.5f, Ui.TEXT_SUB);
+        lb.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rb.addView(lb);
+        hudBtnTv = text("—", 10.5f, Ui.TEXT_MAIN);
+        hudBtnTv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        hudBtnTv.setGravity(Gravity.END);
+        hudBtnTv.setMaxLines(1);
+        hudBtnTv.setEllipsize(TextUtils.TruncateAt.END);
+        hudBtnTv.setMaxWidth(Ui.dpi(this, 126f));
+        rb.addView(hudBtnTv);
+        hudBtnSubTv = text("共 0 次", 8.5f, 0xFF8A857A);
+        LinearLayout.LayoutParams bslp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bslp.topMargin = Ui.dpi(this, 1f);
+        hudPanel.addView(hudBtnSubTv, bslp);
+
         // 底部三列
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.HORIZONTAL);
@@ -1039,7 +1627,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     private void updateHudVisibility() {
         if (hudPanel == null) return;
-        boolean show = inEditor && !hiddenMode && nv.isHudVisible();
+        boolean show = inEditor && !hiddenMode && !toolPopupOpen && nv.isHudVisible();
         hudPanel.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) startHudLoop();
         else stopHudLoop();
@@ -1061,6 +1649,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         updateZoomPill();
         updateEmptyHint();
         updateHudVisibility();
+        updateSelectionBar();
     }
 
     private void startHudLoop() {
@@ -1090,13 +1679,400 @@ public class MainActivity extends Activity implements NoteView.Listener {
         hudEvtTv.setText("事件 " + nv.hudEvtRate + "/s");
         hudFpsTv.setText("帧率 " + nv.hudFps + " FPS");
         hudHzTv.setText(String.format(Locale.US, "刷新率 %.0fHz", curHz));
+        if (hudKeyTv != null) {
+            hudKeyTv.setText(nv.hudKeySig);
+            hudKeySubTv.setText("共 " + nv.hudKeyCount + " 次 · keyCode↓/↑");
+            hudBtnTv.setText(nv.hudBtnSig);
+            hudBtnSubTv.setText("共 " + nv.hudBtnCount + " 次 · bs/tt");
+        }
+    }
+
+    // =====================================================================
+    //  工具坞 / 工具二级菜单
+    // =====================================================================
+    private void selectTool(int t) {
+        if (nv.getTool() != t) nv.setTool(t);
+        updateDock();
+        if (toolPopupOpen) {
+            toolPopupFor = t;
+            rebuildToolPopup();
+        }
+        if (menuOpen) rebuildMenu();
     }
 
     private void onToolClick(int t) {
-        if (nv.getTool() == t) return;
-        nv.setTool(t);
+        if (nv.getTool() != t) {
+            // 第一次点击：直接切换为该功能，不弹二级菜单
+            if (toolPopupOpen) closeToolPopup(false);
+            nv.setTool(t);
+            updateDock();
+            if (menuOpen) rebuildMenu();
+            return;
+        }
+        // 再次点击当前已选中的工具键：展开 / 收起二级菜单
+        if (toolPopupOpen && toolPopupFor == t) {
+            closeToolPopup(false);
+        } else {
+            openToolPopup(t);
+        }
+    }
+
+    private void openToolPopup(int tool) {
+        if (!inEditor || hiddenMode || toolPopupBox == null) return;
+        toolPopupFor = tool;
+        toolPopupOpen = true;
+        rebuildToolPopup();
+        toolPopupScrim.setVisibility(View.VISIBLE);
+        toolPopupBox.animate().cancel();
+        toolPopupBox.setVisibility(View.VISIBLE);
+        toolPopupBox.setAlpha(0f);
+        toolPopupBox.setTranslationY(-Ui.dp(this, 8f));
+        toolPopupBox.animate().alpha(1f).translationY(0f).setDuration(140L).start();
+        // 弹层打开时让出顶部空间：暂时隐藏压感 HUD 与选区快捷条，避免竖屏下互相遮挡
+        updateHudVisibility();
+        updateSelectionBar();
+    }
+
+    private void closeToolPopup(boolean animate) {
+        if (!toolPopupOpen || toolPopupBox == null) {
+            toolPopupOpen = false;
+            toolPopupFor = -1;
+            return;
+        }
+        toolPopupOpen = false;
+        toolPopupFor = -1;
+        toolPopupBox.animate().cancel();
+        toolPopupScrim.setVisibility(View.GONE);
+        if (animate) {
+            toolPopupBox.animate().alpha(0f).translationY(-Ui.dp(this, 6f)).setDuration(110L)
+                    .withEndAction(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!toolPopupOpen) toolPopupBox.setVisibility(View.GONE);
+                        }
+                    }).start();
+        } else {
+            if (toolPopupBox.getAnimation() != null) toolPopupBox.clearAnimation();
+            toolPopupBox.setVisibility(View.GONE);
+        }
+        updateHudVisibility();
+        updateSelectionBar();
+    }
+
+    /** 弹层内任一设置变化后：刷新工具坞高亮、弹层内容与（若打开的）主菜单。 */
+    private void toolPopupChanged() {
         updateDock();
+        if (toolPopupOpen) rebuildToolPopup();
         if (menuOpen) rebuildMenu();
+    }
+
+    private void rebuildToolPopup() {
+        if (toolPopupBox == null || !toolPopupOpen) return;
+        toolPopupBox.removeAllViews();
+        final int tool = toolPopupFor;
+        if (tool < 0 || tool > 3) return;
+
+        // 标题行
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView hi = iconView(TOOL_RES[tool], Ui.ACCENT, 18f);
+        LinearLayout.LayoutParams hilp = new LinearLayout.LayoutParams(Ui.dpi(this, 18f), Ui.dpi(this, 18f));
+        hilp.rightMargin = Ui.dpi(this, 8f);
+        hdr.addView(hi, hilp);
+        TextView ht = text(TOOL_LABEL[tool] + " · 设置", 14f, Ui.TEXT_MAIN);
+        ht.setTypeface(Ui.serifBold());
+        ht.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(ht);
+        hdr.addView(iconButton(R.drawable.ic_close, Ui.TEXT_MAIN, 26f, 15f, new Runnable() {
+            @Override
+            public void run() {
+                closeToolPopup(false);
+            }
+        }));
+        toolPopupBox.addView(hdr);
+
+        if (tool == TOOL_PEN || tool == TOOL_HL) {
+            final boolean penTool = tool == TOOL_PEN;
+            toolPopupBox.addView(sectionLabel("颜色"));
+            HorizontalScrollView hsv = new HorizontalScrollView(this);
+            hsv.setHorizontalScrollBarEnabled(false);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
+            final String cur = penTool ? nv.getPenColor() : nv.getHlColor();
+            String[] presets = penTool ? Ink.PEN_COLORS : Ink.HL_COLORS;
+            for (int i = 0; i < presets.length; i++) {
+                final String hex = presets[i];
+                row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 28f, new Runnable() {
+                    @Override
+                    public void run() {
+                        if (penTool) nv.setPenColor(hex, false);
+                        else nv.setHlColor(hex, false);
+                        toolPopupChanged();
+                    }
+                }));
+            }
+            for (int i = 0; i < Ink.EXT_COLORS.length; i++) {
+                final String hex = Ink.EXT_COLORS[i];
+                row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 23f, new Runnable() {
+                    @Override
+                    public void run() {
+                        if (penTool) nv.setPenColor(hex, false);
+                        else nv.setHlColor(hex, false);
+                        toolPopupChanged();
+                    }
+                }));
+            }
+            row.addView(plusSwatch(23f, new Runnable() {
+                @Override
+                public void run() {
+                    ColorPickerDialog.show(MainActivity.this, cur, new ColorPickerDialog.OnPick() {
+                        @Override
+                        public void onPick(String hex) {
+                            if (penTool) nv.setPenColor(hex, true);
+                            else nv.setHlColor(hex, true);
+                            toolPopupChanged();
+                        }
+                    });
+                }
+            }));
+            hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            toolPopupBox.addView(hsv);
+
+            toolPopupBox.addView(sectionLabel("粗细"));
+            LinearLayout row2 = new LinearLayout(this);
+            row2.setOrientation(LinearLayout.HORIZONTAL);
+            row2.setGravity(Gravity.CENTER_VERTICAL);
+            final int curSize = penTool ? nv.getPenSize() : nv.getHlSize();
+            float[] ws = penTool ? Ink.PEN_W : Ink.HL_W;
+            for (int i = 0; i < 3; i++) {
+                final int si = i;
+                boolean sel = curSize == i;
+                FrameLayout b = new FrameLayout(this);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(Ui.dpi(this, 44f), Ui.dpi(this, 44f));
+                if (i > 0) blp.leftMargin = Ui.dpi(this, 8f);
+                b.setLayoutParams(blp);
+                b.setBackground(sel ? Ui.oval(0x26F06A4A, Ui.ACCENT, 1.5f * d) : Ui.oval(0x14FFFFFF, 0x33FFFFFF, 1f * d));
+                float dia = penTool ? (4f + ws[i] * 2.1f) : (ws[i] * 0.7f);
+                if (dia > 26f) dia = 26f;
+                View dot = new View(this);
+                dot.setBackground(Ui.oval(0xFFF6F1E6, 0, 0));
+                b.addView(dot, new FrameLayout.LayoutParams(Ui.dpi(this, dia), Ui.dpi(this, dia), Gravity.CENTER));
+                b.setClickable(true);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (penTool) nv.setPenSize(si);
+                        else nv.setHlSize(si);
+                        toolPopupChanged();
+                    }
+                });
+                row2.addView(b);
+            }
+            toolPopupBox.addView(row2);
+
+            if (penTool) {
+                LinearLayout seg = segmented(new String[]{"笔锋 · 开", "笔锋 · 关"}, nv.isPenTaper() ? 0 : 1, new IntCb() {
+                    @Override
+                    public void on(int idx) {
+                        nv.setPenTaper(idx == 0);
+                        toolPopupChanged();
+                    }
+                });
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                slp.topMargin = Ui.dpi(this, 10f);
+                toolPopupBox.addView(seg, slp);
+            }
+            TextView tip = text(penTool
+                            ? "按住笔侧键书写 = 临时橡皮 · 悬空单击切橡皮/画笔 · 悬空双击画笔红/黑互切"
+                            : "叠在墨迹上自动正片叠底，不遮字 · 按住笔侧键也可临时橡皮 · 悬空双击更换荧光色",
+                    10f, 0xFF9A958A);
+            LinearLayout.LayoutParams tiplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tiplp.topMargin = Ui.dpi(this, 9f);
+            toolPopupBox.addView(tip, tiplp);
+        } else if (tool == TOOL_ERASER) {
+            toolPopupBox.addView(sectionLabel("橡皮大小"));
+            LinearLayout row2 = new LinearLayout(this);
+            row2.setOrientation(LinearLayout.HORIZONTAL);
+            row2.setGravity(Gravity.CENTER_VERTICAL);
+            final int curSize = nv.getEraserSize();
+            for (int i = 0; i < 3; i++) {
+                final int si = i;
+                boolean sel = curSize == i;
+                FrameLayout b = new FrameLayout(this);
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(Ui.dpi(this, 44f), Ui.dpi(this, 44f));
+                if (i > 0) blp.leftMargin = Ui.dpi(this, 8f);
+                b.setLayoutParams(blp);
+                b.setBackground(sel ? Ui.oval(0x26F06A4A, Ui.ACCENT, 1.5f * d) : Ui.oval(0x14FFFFFF, 0x33FFFFFF, 1f * d));
+                float dia = Math.min(26f, Ink.ER_R[i] * 0.62f);
+                View dot = new View(this);
+                dot.setBackground(Ui.oval(0xFFF6F1E6, 0, 0));
+                b.addView(dot, new FrameLayout.LayoutParams(Ui.dpi(this, dia), Ui.dpi(this, dia), Gravity.CENTER));
+                b.setClickable(true);
+                b.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        nv.setEraserSize(si);
+                        toolPopupChanged();
+                    }
+                });
+                row2.addView(b);
+            }
+            toolPopupBox.addView(row2);
+            LinearLayout seg = segmented(new String[]{"局部擦除", "整笔擦除"}, nv.isEraserWhole() ? 1 : 0, new IntCb() {
+                @Override
+                public void on(int idx) {
+                    nv.setEraserWhole(idx == 1);
+                    toolPopupChanged();
+                }
+            });
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.topMargin = Ui.dpi(this, 10f);
+            toolPopupBox.addView(seg, slp);
+            TextView tip = text("局部擦除：擦过处切开笔迹、保留两侧 · 整笔擦除：碰到即删整笔", 10f, 0xFF9A958A);
+            LinearLayout.LayoutParams tiplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            tiplp.topMargin = Ui.dpi(this, 9f);
+            toolPopupBox.addView(tip, tiplp);
+        } else {
+            toolPopupBox.addView(sectionLabel("选区操作"));
+            final int sc = nv.selectedCount();
+            if (sc > 0) {
+                TextView info = text("已选 " + sc + " 笔 · 拖动选区移动 · 拖四角手柄等比缩放", 11.5f, 0xFFCFC9BD);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                ilp.bottomMargin = Ui.dpi(this, 8f);
+                toolPopupBox.addView(info, ilp);
+                LinearLayout srow = new LinearLayout(this);
+                srow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                srlp.bottomMargin = Ui.dpi(this, 8f);
+                LinearLayout sm = pillBtn(R.drawable.ic_minus, "缩小", false, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.scaleSelectionBy(0.8f);
+                        toolPopupChanged();
+                    }
+                });
+                LinearLayout.LayoutParams smlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                smlp.rightMargin = Ui.dpi(this, 6f);
+                srow.addView(sm, smlp);
+                LinearLayout sp = pillBtn(R.drawable.ic_plus, "放大", false, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.scaleSelectionBy(1.25f);
+                        toolPopupChanged();
+                    }
+                });
+                LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                splp.leftMargin = Ui.dpi(this, 6f);
+                srow.addView(sp, splp);
+                toolPopupBox.addView(srow, srlp);
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout cp = pillBtn(R.drawable.ic_copy, "复制一份", false, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.duplicateSelection();
+                        toolPopupChanged();
+                    }
+                });
+                LinearLayout.LayoutParams cplp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                cplp.rightMargin = Ui.dpi(this, 6f);
+                row.addView(cp, cplp);
+                LinearLayout dl = pillBtn(R.drawable.ic_trash, "删除", true, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.deleteSelection();
+                        toolPopupChanged();
+                    }
+                });
+                LinearLayout.LayoutParams dplp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                dplp.leftMargin = Ui.dpi(this, 6f);
+                row.addView(dl, dplp);
+                toolPopupBox.addView(row);
+
+                final boolean hasPen = nv.selectionHasPen();
+                final boolean hasHl = nv.selectionHasHl();
+                if (hasPen || hasHl) {
+                    toolPopupBox.addView(sectionLabel("选区颜色"));
+                    if (hasPen) popupPalette(true, hasPen && hasHl);
+                    if (hasHl) popupPalette(false, hasPen && hasHl);
+                }
+            } else {
+                TextView info = text("用笔画一个闭合圈并停住约半秒，或直接用笔尖拖出套索圈选笔迹。", 11.5f, Ui.TEXT_SUB);
+                info.setLineSpacing(Ui.dp(this, 2f), 1f);
+                toolPopupBox.addView(info);
+            }
+            LinearLayout br = new LinearLayout(this);
+            br.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            brlp.topMargin = Ui.dpi(this, 12f);
+            LinearLayout back = pillBtn(R.drawable.ic_pen, "回到画笔", false, new Runnable() {
+                @Override
+                public void run() {
+                    nv.setTool(TOOL_PEN);
+                    closeToolPopup(false);
+                    updateDock();
+                    if (menuOpen) rebuildMenu();
+                }
+            });
+            LinearLayout.LayoutParams blp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            blp2.rightMargin = Ui.dpi(this, 6f);
+            br.addView(back, blp2);
+            toolPopupBox.addView(br);
+        }
+    }
+
+    /** 弹层里的选区色板（与侧栏菜单同一套颜色）。 */
+    private void popupPalette(final boolean forPen, boolean withLabel) {
+        if (withLabel) {
+            TextView l = text(forPen ? "画笔" : "荧光笔", 10f, 0xFF9A958A);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            llp.topMargin = Ui.dpi(this, 2f);
+            toolPopupBox.addView(l, llp);
+        }
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
+        String[] presets = forPen ? Ink.PEN_COLORS : Ink.HL_COLORS;
+        for (int i = 0; i < presets.length; i++) {
+            final String hex = presets[i];
+            row.addView(swatch(hex, false, 23f, new Runnable() {
+                @Override
+                public void run() {
+                    nv.recolorSelection(hex, forPen, !forPen);
+                    toolPopupChanged();
+                }
+            }));
+        }
+        for (int i = 0; i < Ink.EXT_COLORS.length; i++) {
+            final String hex = Ink.EXT_COLORS[i];
+            row.addView(swatch(hex, false, 21f, new Runnable() {
+                @Override
+                public void run() {
+                    nv.recolorSelection(hex, forPen, !forPen);
+                    toolPopupChanged();
+                }
+            }));
+        }
+        row.addView(plusSwatch(21f, new Runnable() {
+            @Override
+            public void run() {
+                ColorPickerDialog.show(MainActivity.this, forPen ? nv.getPenColor() : nv.getHlColor(), new ColorPickerDialog.OnPick() {
+                    @Override
+                    public void onPick(String hex) {
+                        nv.recolorSelection(hex, forPen, !forPen);
+                        toolPopupChanged();
+                    }
+                });
+            }
+        }));
+        hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        toolPopupBox.addView(hsv);
     }
 
     // =====================================================================
@@ -1107,6 +2083,12 @@ public class MainActivity extends Activity implements NoteView.Listener {
         if (!inEditor) return;
         updateTopButtons();
         updateEmptyHint();
+        if (nv.selectedCount() > 0) rebuildSelBar();
+        updateSelectionBar();
+        if (toolPopupOpen) {
+            toolPopupFor = nv.getTool();
+            rebuildToolPopup();
+        }
         if (menuOpen) rebuildMenu();
     }
 
@@ -1114,6 +2096,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
     public void onToolChanged() {
         if (!inEditor) return;
         updateDock();
+        updateSelectionBar();
+        if (toolPopupOpen) {
+            toolPopupFor = nv.getTool();
+            rebuildToolPopup();
+        }
         if (menuOpen) rebuildMenu();
     }
 
@@ -1121,6 +2108,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     public void onViewChanged() {
         if (!inEditor) return;
         updateZoomPill();
+        updateSelectionBar();
         if (menuOpen) rebuildMenu();
     }
 
@@ -1135,6 +2123,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private void enterHidden() {
         if (!inEditor || hiddenMode) return;
         if (menuOpen) closeMenu(false);
+        closeToolPopup(false);
         hiddenMode = true;
         updateChromeForState();
         if (!hiddenToastShown) {
@@ -1208,7 +2197,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
         Window w = dl.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            w.setLayout(Ui.dpi(this, widthDp), WindowManager.LayoutParams.WRAP_CONTENT);
+            int swPx = getResources().getDisplayMetrics().widthPixels;
+            int wpx = Math.min(Ui.dpi(this, widthDp), swPx - Ui.dpi(this, 24f));
+            if (wpx < Ui.dpi(this, 220f)) wpx = Ui.dpi(this, 220f);
+            w.setLayout(wpx, WindowManager.LayoutParams.WRAP_CONTENT);
             w.setGravity(Gravity.CENTER);
             WindowManager.LayoutParams lp = w.getAttributes();
             lp.dimAmount = 0.55f;
@@ -1382,21 +2374,51 @@ public class MainActivity extends Activity implements NoteView.Listener {
         body.setLineSpacing(Ui.dp(this, 4f), 1f);
         body.setText("【手写笔】\n"
                 + "· 落笔即书写，抬笔成笔迹；压感变宽、可选笔锋\n"
-                + "· 用笔画一个闭合圈并停住约半秒 → 自动切到选择并圈选圈内笔迹\n"
-                + "· 选择模式下笔尖双击 → 回到画笔\n"
+                + "· 用笔画一个闭合圈并停住约半秒（看到进度环）→ 自动切到选择并圈选圈内笔迹\n"
+                + "· 若不想触发圈选：在进度环走完前直接抬笔或移开笔尖即可，这一笔照常保留，不会丢失\n"
+                + "· 选择模式 / 橡皮模式下笔尖双击 → 回到画笔\n"
                 + "· 选择模式：在选区包围盒内落笔拖动 = 移动选区；在选区外落笔拖出套索 = 圈选\n"
+                + "· 选中后拖选区四角的圆形手柄 = 以对角为锚点等比缩放；工具面板 / 菜单里也可「缩小 80% / 放大 125%」\n"
+                + "· 选中后选区旁出现快捷条：预设改色 / 复制 / 删除 / 取消\n"
                 + "· 屏幕转动手写笔橡皮 = 直接擦除\n\n"
+                + "【手写笔侧键（笔身按钮）】\n"
+                + "· 按住侧键落笔 / 书写中途按下 → 临时橡皮，松开侧键即停（不改工具栏）\n"
+                + "· 悬空单击侧键 → 画笔（或荧光笔）↔ 橡皮 快速切换\n"
+                + "· 悬空双击侧键 → 画笔在红色 / 黑色之间切换（橡皮 / 选择下先切回画笔）；荧光笔切换上一个荧光色\n"
+                + "· OPPO Pencil 3 按键走 KEY_F21（Android 16+ keyCode 334），已兼容 STYLUS_BUTTON_* 与 F21~F24\n"
+                + "· 压感监视面板实时显示收到的信号：「按键 KEY」= 任意 KeyEvent 的 keyCode↓/↑，\n"
+                + "  「侧键 BTN」= MotionEvent 的 buttonState(bs) / 工具类型(tt) 与悬空按键事件\n\n"
+                + "【顶部工具坞与二级菜单】\n"
+                + "· 顶部中央 4 个工具键：画笔 / 荧光笔 / 橡皮 / 选择\n"
+                + "· 单击未选中的工具键 → 直接切换到该工具（不弹菜单）\n"
+                + "· 再次单击当前已选中的工具键 → 在上方展开二级菜单：\n"
+                + "  画笔 = 颜色(预设+扩展+自定义) / 粗细 / 笔锋开关\n"
+                + "  荧光笔 = 颜色 / 粗细 · 橡皮 = 大小 / 局部·整笔擦除\n"
+                + "  选择 = 选区操作（复制/删除/改色/回到画笔）\n"
+                + "· 弹层打开时再点同一工具键、点空白处、按返回键或 Esc 关闭；点其他工具键直接切换并收起\n\n"
                 + "【橡皮】\n"
-                + "· 局部擦除：擦过的地方切开笔迹，保留两侧\n"
-                + "· 整笔擦除：碰到任意一点即删除整笔\n\n"
+                + "· 选中橡皮后，笔尖悬停处会显示圆形落点指示环（直径 = 实际擦除范围；整笔擦除为虚线环）\n"
+                + "· 按住侧键悬空或按住侧键书写时，指示环会实时跟随擦除位置\n"
+                + "· 局部擦除：擦过的地方切开笔迹，保留两侧（实线环）\n"
+                + "· 整笔擦除：碰到任意一点即删除整笔（虚线环）\n\n"
                 + "【手指】\n"
                 + "· 单指拖动 → 平移画布\n"
                 + "· 双指捏合 / 拖动 → 缩放与平移（以指间中点为锚）\n"
                 + "· 双指轻触 → 撤销；单指轻点不触发任何动作\n"
                 + "· 手写笔书写时，手掌与手指全部忽略\n\n"
                 + "【菜单 ⋯】\n"
-                + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 缩放与适应 /\n"
-                + "压感监视 / 省电 / 重命名 / 导出 PNG / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 纸张·背景 / 缩放与适应 /\n"
+                + "压感监视 / 省电 / 重命名 / 导出 PNG / 导出 SVG / 分享到微信 / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "【纸张 · 背景】\n"
+                + "· 菜单「纸张 · 背景」可选：点阵纸 / 横格线 / 空白（无底纹）\n"
+                + "· 背景色提供 8 种浅色预设（宣纸 / 米白 / 纯白 / 淡青 / 淡粉 / 淡黄 / 护眼绿 / 灰蓝）+ 自定义取色\n"
+                + "· 背景随每份手稿单独保存；画布、缩略图、PNG 与 SVG 导出均保持一致\n\n"
+                + "【分享到微信】\n"
+                + "· 菜单 ⋯ 或手稿卡片菜单 →「分享 PNG 到微信」/「分享 SVG 到微信」\n"
+                + "· 已安装微信时直接进入微信发送界面；未安装时弹出系统分享选择器\n"
+                + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
+                + "【横竖屏】\n"
+                + "· 支持横屏与竖屏自动旋转（sensor），画布保持视口中心，适应视图模式下重新适配\n\n"
                 + "【隐藏界面】\n"
                 + "· 点顶栏闭眼图标或菜单「隐藏全部界面」→ 只留屏幕右缘小把手\n"
                 + "· 点小把手、返回键或 Esc 恢复\n\n"
@@ -1464,13 +2486,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     private void openMenu() {
         if (!inEditor) return;
+        closeToolPopup(false);
         menuOpen = true;
         rebuildMenu();
         menuScrim.setVisibility(View.VISIBLE);
         menuScrim.setAlpha(0f);
         menuScrim.animate().alpha(1f).setDuration(150L).start();
         menuPanel.setVisibility(View.VISIBLE);
-        float w = Ui.dp(this, 306f);
+        float w = Ui.dp(this, menuWidthDp() + 12f);
         menuPanel.setTranslationX(w);
         menuPanel.animate().translationX(0f).setDuration(220L).setInterpolator(new DecelerateInterpolator()).start();
     }
@@ -1490,7 +2513,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     menuScrim.setVisibility(View.GONE);
                 }
             }).start();
-            menuPanel.animate().translationX(Ui.dp(this, 306f)).setDuration(180L)
+            menuPanel.animate().translationX(Ui.dp(this, menuWidthDp() + 12f)).setDuration(180L)
                     .setInterpolator(new AccelerateInterpolator())
                     .withEndAction(new Runnable() {
                         @Override
@@ -1656,6 +2679,44 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
         });
         return b;
+    }
+
+    /** 菜单里的背景色预设行（8 个浅色纸色 + 自定义取色）。 */
+    private HorizontalScrollView paperColorRow() {
+        HorizontalScrollView hsv = new HorizontalScrollView(this);
+        hsv.setHorizontalScrollBarEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dpi(this, 2f), Ui.dpi(this, 8f), Ui.dpi(this, 2f));
+        final String cur = nv.getPaperColor();
+        for (int i = 0; i < Ink.PAPER_PRESETS.length; i++) {
+            final String hex = Ink.PAPER_PRESETS[i];
+            final String label = Ink.PAPER_LABELS[i];
+            row.addView(swatch(hex, hex.equalsIgnoreCase(cur), 26f, new Runnable() {
+                @Override
+                public void run() {
+                    nv.setPaperColor(hex);
+                    toast("背景色 · " + label);
+                    if (menuOpen) rebuildMenu();
+                }
+            }));
+        }
+        row.addView(plusSwatch(24f, new Runnable() {
+            @Override
+            public void run() {
+                ColorPickerDialog.show(MainActivity.this, cur, new ColorPickerDialog.OnPick() {
+                    @Override
+                    public void onPick(String hex) {
+                        nv.setPaperColor(hex);
+                        toast("背景色 · " + hex.toUpperCase(Locale.US));
+                        if (menuOpen) rebuildMenu();
+                    }
+                });
+            }
+        }));
+        hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return hsv;
     }
 
     private void rebuildMenu() {
@@ -1863,10 +2924,35 @@ public class MainActivity extends Activity implements NoteView.Listener {
             final int sc = nv.selectedCount();
             menuBox.addView(sectionLabel("选区操作"));
             if (sc > 0) {
-                TextView info = text("已选 " + sc + " 笔 · 用笔尖可直接拖动选区", 11.5f, 0xFFCFC9BD);
+                TextView info = text("已选 " + sc + " 笔 · 拖动选区移动 · 拖四角手柄等比缩放", 11.5f, 0xFFCFC9BD);
                 LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 ilp.bottomMargin = Ui.dpi(this, 8f);
                 menuBox.addView(info, ilp);
+                LinearLayout srow = new LinearLayout(this);
+                srow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                srlp.bottomMargin = Ui.dpi(this, 8f);
+                LinearLayout sm = pillBtn(R.drawable.ic_minus, "缩小", false, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.scaleSelectionBy(0.8f);
+                        rebuildMenu();
+                    }
+                });
+                LinearLayout.LayoutParams smlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                smlp.rightMargin = Ui.dpi(this, 6f);
+                srow.addView(sm, smlp);
+                LinearLayout sp = pillBtn(R.drawable.ic_plus, "放大", false, new Runnable() {
+                    @Override
+                    public void run() {
+                        nv.scaleSelectionBy(1.25f);
+                        rebuildMenu();
+                    }
+                });
+                LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                splp.leftMargin = Ui.dpi(this, 6f);
+                srow.addView(sp, splp);
+                menuBox.addView(srow, srlp);
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 LinearLayout cp = pillBtn(R.drawable.ic_copy, "复制一份", false, new Runnable() {
@@ -1896,6 +2982,21 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 menuBox.addView(info);
             }
         }
+
+        // 4.5) 纸张 · 背景（点阵纸 / 横格线 / 空白 + 背景色）
+        menuBox.addView(sectionLabel("纸张 · 背景"));
+        LinearLayout pseg = segmented(new String[]{"点阵纸", "横格线", "空白"}, nv.getPaperStyle(), new IntCb() {
+            @Override
+            public void on(int idx) {
+                nv.setPaperStyle(idx);
+                toast(idx == 0 ? "背景 · 点阵纸" : (idx == 1 ? "背景 · 横格线" : "背景 · 空白"));
+                rebuildMenu();
+            }
+        });
+        menuBox.addView(pseg);
+        LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pclp.topMargin = Ui.dpi(this, 9f);
+        menuBox.addView(paperColorRow(), pclp);
 
         // 5) 视图
         menuBox.addView(sectionLabel("视图"));
@@ -1991,6 +3092,35 @@ public class MainActivity extends Activity implements NoteView.Listener {
             public void run() {
                 closeMenu(true);
                 exportPng();
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_download, "导出 SVG", "矢量格式 · 任意放大不失真 · 可导入设计软件", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                exportSvg();
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_share, "分享 PNG 到微信", "裁切到笔迹范围 · 直接发送给微信好友", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                shareCurrentPng();
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_share, "分享 SVG 到微信", "矢量 SVG 文件 · 通过微信发送文件", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                shareCurrentSvg();
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_download, "无损导出 .json", "导出原始手稿 JSON · 完整保留笔迹与设置 · 可重新导入", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                if (nv != null) nv.flushSave();
+                exportNotesLossless(Collections.singletonList(curId), true);
             }
         }));
         menuBox.addView(itemRow(R.drawable.ic_help, "手势与操作说明", null, new Runnable() {
@@ -2192,6 +3322,530 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }
     }
 
+    // ---------- SVG 矢量导出 ----------
+    private void exportSvg() {
+        if (nv == null || nv.strokeCount() == 0) {
+            toast("画布为空，无法导出");
+            return;
+        }
+        final String title = curTitle;
+        final String svg;
+        try {
+            svg = nv.renderSvg(title);
+        } catch (Throwable t) {
+            toast("导出失败");
+            return;
+        }
+        if (svg == null) {
+            toast("导出失败");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String msg = writeSvgFile(svg, title);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        toast(msg);
+                    }
+                });
+            }
+        }, "sujian-svg-export").start();
+    }
+
+    /** 批量（或单份）把手稿导出为 SVG 到 Download/素笺/<标题>-<时间>.svg。 */
+    private void exportNotesSvg(final List<String> ids, final boolean single) {
+        if (ids == null || ids.isEmpty()) {
+            toast("没有可导出的手稿");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int ok = 0;
+                int fail = 0;
+                String firstName = "手稿";
+                for (String id : ids) {
+                    NoteStore.NoteData nd = store.read(id);
+                    String svg = null;
+                    if (nd != null && nd.strokes != null && !nd.strokes.isEmpty()) {
+                        svg = Ink.buildSvg(nd.strokes, nd.title, nd.paperStyle, nd.paperColor);
+                    }
+                    if (svg != null && writeSvgFile(svg, nd.title).startsWith("已导出")) {
+                        if (ok == 0) firstName = nd.title;
+                        ok++;
+                    } else {
+                        fail++;
+                    }
+                }
+                final int fok = ok;
+                final int ffail = fail;
+                final String first = firstName;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (fok <= 0) {
+                            toast("SVG 导出失败（空白手稿没有笔迹）");
+                        } else if (single) {
+                            toast("已导出 SVG「" + first + "」→ 下载/素笺");
+                        } else {
+                            toast("已导出 SVG " + fok + " 份 → 下载/素笺" + (ffail > 0 ? " · " + ffail + " 份失败" : ""));
+                        }
+                    }
+                });
+            }
+        }, "sujian-svg-export").start();
+    }
+
+    /** 把 SVG 文本写入 MediaStore Downloads/素笺/<标题>-<时间>.svg。 */
+    private String writeSvgFile(String svg, String title) {
+        Uri uri = null;
+        try {
+            String name = safeName(title) + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".svg";
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            v.put(MediaStore.Downloads.MIME_TYPE, "image/svg+xml");
+            v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/素笺");
+            v.put(MediaStore.Downloads.IS_PENDING, 1);
+            uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) return "导出失败：无法创建文件";
+            OutputStream os = getContentResolver().openOutputStream(uri);
+            if (os == null) {
+                getContentResolver().delete(uri, null, null);
+                return "导出失败：无法写入";
+            }
+            try {
+                os.write(svg.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            } finally {
+                try {
+                    os.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            return "已导出 SVG · " + name + " → 下载/素笺";
+        } catch (Throwable t) {
+            if (uri != null) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Throwable ignored) {
+                }
+            }
+            return "导出失败：" + t.getClass().getSimpleName();
+        }
+    }
+
+    // =====================================================================
+    //  分享到微信（PNG / SVG）
+    // =====================================================================
+    private static String stampForFile() {
+        return new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+    }
+
+    private void cleanupShareDir(File dir) {
+        try {
+            File[] fs = dir.listFiles();
+            if (fs == null) return;
+            long cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L;
+            for (File f : fs) {
+                if (f.isFile() && f.lastModified() < cutoff) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private File writeShareBitmap(Bitmap bmp, String name) {
+        if (bmp == null) return null;
+        try {
+            File dir = ShareProvider.shareDir(this);
+            cleanupShareDir(dir);
+            File f = new File(dir, name);
+            FileOutputStream fos = new FileOutputStream(f);
+            try {
+                if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)) return null;
+                fos.flush();
+            } finally {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            return f;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private File writeShareText(String text, String name) {
+        if (text == null) return null;
+        try {
+            File dir = ShareProvider.shareDir(this);
+            cleanupShareDir(dir);
+            File f = new File(dir, name);
+            FileOutputStream fos = new FileOutputStream(f);
+            try {
+                fos.write(text.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            } finally {
+                try {
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            return f;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 通过临时授权的 content:// 把缓存文件发给微信；未安装微信则退回系统分享选择器。 */
+    private void shareToWechat(File f, String mime, String title) {
+        if (f == null || !f.exists()) {
+            toast("分享失败：无法生成分享文件");
+            return;
+        }
+        try {
+            Uri uri = ShareProvider.uriFor(f);
+            String t = (title == null || title.trim().isEmpty()) ? "素笺手稿" : title.trim();
+            Intent it = new Intent(Intent.ACTION_SEND);
+            it.setType(mime);
+            it.putExtra(Intent.EXTRA_STREAM, uri);
+            it.putExtra(Intent.EXTRA_SUBJECT, t);
+            it.putExtra(Intent.EXTRA_TEXT, t + " · 素笺手稿");
+            it.setClipData(ClipData.newRawUri(t, uri));
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent wechat = new Intent(it);
+            wechat.setPackage("com.tencent.mm");
+            if (wechat.resolveActivity(getPackageManager()) != null) {
+                startActivity(wechat);
+                toast("正在分享到微信 · " + t);
+            } else {
+                startActivity(Intent.createChooser(it, "分享到"));
+            }
+        } catch (Throwable ex) {
+            toast("分享失败：" + ex.getClass().getSimpleName());
+        }
+    }
+
+    private void shareCurrentPng() {
+        if (nv == null || nv.strokeCount() == 0) {
+            toast("画布为空，无法分享");
+            return;
+        }
+        final Bitmap bmp;
+        try {
+            bmp = nv.renderExport();
+        } catch (Throwable t) {
+            toast("分享失败");
+            return;
+        }
+        if (bmp == null) {
+            toast("分享失败");
+            return;
+        }
+        final String title = curTitle;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                File f = writeShareBitmap(bmp, safeName(title) + "-" + stampForFile() + ".png");
+                try {
+                    bmp.recycle();
+                } catch (Throwable ignored) {
+                }
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        shareToWechat(f, "image/png", title);
+                    }
+                });
+            }
+        }, "sujian-share-png").start();
+    }
+
+    private void shareCurrentSvg() {
+        if (nv == null || nv.strokeCount() == 0) {
+            toast("画布为空，无法分享");
+            return;
+        }
+        final String title = curTitle;
+        final String svg;
+        try {
+            svg = nv.renderSvg(title);
+        } catch (Throwable t) {
+            toast("分享失败");
+            return;
+        }
+        if (svg == null) {
+            toast("分享失败");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final File f = writeShareText(svg, safeName(title) + "-" + stampForFile() + ".svg");
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        shareToWechat(f, "image/svg+xml", title);
+                    }
+                });
+            }
+        }, "sujian-share-svg").start();
+    }
+
+    private void shareNotePng(final String id) {
+        final float density = d;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                NoteStore.NoteData nd = store.read(id);
+                if (nd == null || nd.strokes == null || nd.strokes.isEmpty()) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            toast("空白手稿没有可分享的笔迹");
+                        }
+                    });
+                    return;
+                }
+                Bitmap bmp = null;
+                try {
+                    bmp = Ink.renderExport(nd.strokes, nd.paperStyle, nd.paperColor, density, nd.powerSave);
+                } catch (Throwable ignored) {
+                }
+                if (bmp == null) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            toast("分享失败");
+                        }
+                    });
+                    return;
+                }
+                final File f = writeShareBitmap(bmp, safeName(nd.title) + "-" + stampForFile() + ".png");
+                try {
+                    bmp.recycle();
+                } catch (Throwable ignored) {
+                }
+                final String title = nd.title;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        shareToWechat(f, "image/png", title);
+                    }
+                });
+            }
+        }, "sujian-share-png").start();
+    }
+
+    private void shareNoteSvg(final String id) {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                NoteStore.NoteData nd = store.read(id);
+                if (nd == null || nd.strokes == null || nd.strokes.isEmpty()) {
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            toast("空白手稿没有可分享的笔迹");
+                        }
+                    });
+                    return;
+                }
+                final String svg = Ink.buildSvg(nd.strokes, nd.title, nd.paperStyle, nd.paperColor);
+                final File f = writeShareText(svg, safeName(nd.title) + "-" + stampForFile() + ".svg");
+                final String title = nd.title;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        shareToWechat(f, "image/svg+xml", title);
+                    }
+                });
+            }
+        }, "sujian-share-svg").start();
+    }
+
+    // =====================================================================
+    //  无损导出 / 导入（.json = 原始手稿 JSON，可无损还原）
+    // =====================================================================
+    private void exportNotesLossless(final List<String> ids, final boolean single) {
+        if (ids == null || ids.isEmpty()) {
+            toast("没有可导出的手稿");
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int ok = 0;
+                int fail = 0;
+                String firstName = "手稿";
+                for (String id : ids) {
+                    String json = store.exportJson(id);
+                    NoteStore.NoteData nd = json == null ? null : store.read(id);
+                    if (json == null || nd == null) {
+                        fail++;
+                        continue;
+                    }
+                    if (writeSujianFile(json, nd.title)) {
+                        if (ok == 0) firstName = nd.title;
+                        ok++;
+                    } else {
+                        fail++;
+                    }
+                    // 无损备份统一使用标准 JSON 格式，扩展名 .json
+                }
+                final int fok = ok;
+                final int ffail = fail;
+                final String first = firstName;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (fok <= 0) {
+                            toast("无损导出失败");
+                        } else if (single) {
+                            toast("已无损导出「" + first + "」→ 下载/素笺 · 可再次导入");
+                        } else {
+                            toast("已无损导出 " + fok + " 份 → 下载/素笺" + (ffail > 0 ? " · " + ffail + " 份失败" : "") + " · 可导入恢复");
+                        }
+                    }
+                });
+            }
+        }, "sujian-lossless-export").start();
+    }
+
+    /** 把原始手稿 JSON 写入 MediaStore Downloads/素笺/<标题>-<时间>.json。 */
+    private boolean writeSujianFile(String json, String title) {
+        Uri uri = null;
+        try {
+            String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+            String name = safeName(title) + "-" + stamp + ".json";
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+            v.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+            v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/素笺");
+            v.put(MediaStore.Downloads.IS_PENDING, 1);
+            uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+            if (uri == null) return false;
+            OutputStream os = getContentResolver().openOutputStream(uri);
+            if (os == null) {
+                getContentResolver().delete(uri, null, null);
+                return false;
+            }
+            try {
+                os.write(json.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+            } finally {
+                try {
+                    os.close();
+                } catch (Throwable ignored) {
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.Downloads.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            return true;
+        } catch (Throwable t) {
+            if (uri != null) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Throwable ignored) {
+                }
+            }
+            return false;
+        }
+    }
+
+    private void pickImportFiles() {
+        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        it.setType("*/*");
+        it.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(it, REQ_IMPORT);
+        } catch (Throwable t) {
+            toast("无法打开文件选择器");
+        }
+    }
+
+    private String readUriText(Uri uri) {
+        InputStream in = null;
+        try {
+            in = getContentResolver().openInputStream(uri);
+            if (in == null) return null;
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            long total = 0;
+            while ((r = in.read(buf)) > 0) {
+                total += r;
+                if (total > 64L * 1024 * 1024) return null;
+                bos.write(buf, 0, r);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_IMPORT || resultCode != RESULT_OK || data == null) return;
+        final ArrayList<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        toast("正在导入 " + uris.size() + " 份手稿…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int ok = 0;
+                int fail = 0;
+                for (Uri u : uris) {
+                    String txt = readUriText(u);
+                    NoteStore.Meta m = txt == null ? null : store.importJson(txt, d);
+                    if (m != null) ok++;
+                    else fail++;
+                }
+                final int fok = ok;
+                final int ffail = fail;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        refreshLibrary();
+                        if (fok > 0) {
+                            toast("已无损导入 " + fok + " 份手稿" + (ffail > 0 ? " · " + ffail + " 份失败" : ""));
+                        } else {
+                            toast("导入失败：不是有效的素笺手稿 JSON 备份");
+                        }
+                    }
+                });
+            }
+        }, "sujian-lossless-import").start();
+    }
+
     private String safeName(String s) {
         if (s == null || s.trim().isEmpty()) s = "未命名";
         StringBuilder sb = new StringBuilder();
@@ -2212,9 +3866,17 @@ public class MainActivity extends Activity implements NoteView.Listener {
     // =====================================================================
     @Override
     public void onBackPressed() {
+        if (libSelectMode) {
+            exitLibSelect();
+            return;
+        }
         if (inEditor) {
             if (menuOpen) {
                 closeMenu(true);
+                return;
+            }
+            if (toolPopupOpen) {
+                closeToolPopup(false);
                 return;
             }
             if (hiddenMode) {
@@ -2232,10 +3894,31 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        int act = ev.getActionMasked();
+        if (inEditor && nv != null && (act == MotionEvent.ACTION_HOVER_ENTER
+                || act == MotionEvent.ACTION_HOVER_MOVE || act == MotionEvent.ACTION_HOVER_EXIT)) {
+            if (nv.onStylusHover(ev)) return true;
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int kc = event.getKeyCode();
+        if (inEditor && nv != null) {
+            nv.noteKeySignal(event);
+            if (NoteView.isStylusButtonKey(kc) && nv.onStylusButtonKey(kc, event)) return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (inEditor) {
             if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
                 if (menuOpen) closeMenu(true);
+                else if (toolPopupOpen) closeToolPopup(false);
                 else if (hiddenMode) exitHidden();
                 else if (nv.selectedCount() > 0) nv.clearSelection();
                 return true;
@@ -2255,17 +3938,17 @@ public class MainActivity extends Activity implements NoteView.Listener {
             } else {
                 switch (keyCode) {
                     case KeyEvent.KEYCODE_P:
-                        onToolClick(TOOL_PEN);
+                        selectTool(TOOL_PEN);
                         return true;
                     case KeyEvent.KEYCODE_H:
-                        onToolClick(TOOL_HL);
+                        selectTool(TOOL_HL);
                         return true;
                     case KeyEvent.KEYCODE_E:
-                        onToolClick(TOOL_ERASER);
+                        selectTool(TOOL_ERASER);
                         return true;
                     case KeyEvent.KEYCODE_V:
                     case KeyEvent.KEYCODE_S:
-                        onToolClick(TOOL_SELECT);
+                        selectTool(TOOL_SELECT);
                         return true;
                     case KeyEvent.KEYCODE_1:
                         setSizeKey(0);

@@ -66,6 +66,10 @@ public final class NoteStore {
         public boolean powerSave = false;
         public boolean hudVisible = true;
 
+        // 背景：0 点阵纸 / 1 横格线 / 2 空白 + 背景色（HEX）
+        public int paperStyle = Ink.PAPER_DOT;
+        public String paperColor = Ink.PAPER_DEFAULT;
+
         public float vs = 0f;
         public float vtx = 0f;
         public float vty = 0f;
@@ -252,6 +256,11 @@ public final class NoteStore {
         o.put("powerSave", d.powerSave);
         o.put("hudVisible", d.hudVisible);
 
+        JSONObject paper = new JSONObject();
+        paper.put("style", Ink.clampPaperStyle(d.paperStyle));
+        paper.put("color", Ink.normPaperColor(d.paperColor));
+        o.put("paper", paper);
+
         JSONObject v = new JSONObject();
         v.put("vs", Math.round(d.vs * 1000f) / 1000.0);
         v.put("vtx", Math.round(d.vtx * 100f) / 100.0);
@@ -290,6 +299,11 @@ public final class NoteStore {
         }
         d.powerSave = o.optBoolean("powerSave", false);
         d.hudVisible = o.optBoolean("hudVisible", true);
+        JSONObject paper = o.optJSONObject("paper");
+        if (paper != null) {
+            d.paperStyle = Ink.clampPaperStyle(paper.optInt("style", Ink.PAPER_DOT));
+            d.paperColor = Ink.normPaperColor(paper.optString("color", Ink.PAPER_DEFAULT));
+        }
         JSONObject v = o.optJSONObject("view");
         if (v != null) {
             d.vs = (float) v.optDouble("vs", 0);
@@ -332,7 +346,8 @@ public final class NoteStore {
         }
         // 缩略图（失败不影响主文件）
         try {
-            Bitmap th = Ink.renderThumbnail(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes, THUMB_W, THUMB_H);
+            Bitmap th = Ink.renderThumbnail(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes,
+                    THUMB_W, THUMB_H, d.paperStyle, d.paperColor);
             File ttmp = new File(dir, d.id + ".thumb.tmp");
             File tdst = thumbFile(d.id);
             FileOutputStream fos = new FileOutputStream(ttmp);
@@ -372,6 +387,45 @@ public final class NoteStore {
         }
     }
 
+    // ---------- 无损导出 / 导入（.json = 原始手稿 JSON，完整保留笔迹点列与全部设置；兼容旧 .sujian） ----------
+    /** 读取某份手稿的原始 JSON 文本；原样导出，不经二次解析，保证逐字节无损。 */
+    public String exportJson(String id) {
+        if (id == null) return null;
+        File f = jsonFile(id);
+        if (!f.exists() || f.length() == 0) return null;
+        return readText(f);
+    }
+
+    /**
+     * 导入一份无损导出的手稿（支持素笺原始 JSON 或带 note 字段的封装 JSON）。
+     * 分配全新 id，保留标题、全部笔迹、压感、工具设置与视图设置；写入后自动生成缩略图。
+     */
+    public Meta importJson(String raw, float density) {
+        if (raw == null) return null;
+        String t = raw.trim();
+        if (t.isEmpty() || !t.startsWith("{")) return null;
+        try {
+            JSONObject root = new JSONObject(t);
+            JSONObject note = root.optJSONObject("note");
+            if (note == null) note = root;
+            if (!note.has("strokes")) return null;
+            NoteData d = fromJson(note);
+            d.id = genId();
+            d.updatedAt = System.currentTimeMillis();
+            if (d.title == null || d.title.trim().isEmpty()) d.title = "未命名";
+            if (d.vs <= 0f) {
+                d.vs = density > 0f ? density : 1f;
+                d.vtx = 120f * d.vs;
+                d.vty = 96f * d.vs;
+                d.fitted = false;
+            }
+            write(d);
+            return metaOf(d);
+        } catch (Throwable t2) {
+            return null;
+        }
+    }
+
     // ---------- 操作 ----------
     public Meta duplicate(String id) {
         NoteData d = read(id);
@@ -394,6 +448,8 @@ public final class NoteStore {
         n.eraserSize = d.eraserSize;
         n.powerSave = d.powerSave;
         n.hudVisible = d.hudVisible;
+        n.paperStyle = d.paperStyle;
+        n.paperColor = d.paperColor;
         n.vs = d.vs;
         n.vtx = d.vtx;
         n.vty = d.vty;
@@ -438,7 +494,7 @@ public final class NoteStore {
         NoteData d = read(id);
         if (d == null) return null;
         try {
-            b = Ink.renderThumbnail(d.strokes, THUMB_W, THUMB_H);
+            b = Ink.renderThumbnail(d.strokes, THUMB_W, THUMB_H, d.paperStyle, d.paperColor);
             File ttmp = new File(dir, id + ".thumb.tmp");
             FileOutputStream fos = new FileOutputStream(ttmp);
             try {
