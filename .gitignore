@@ -28,3 +28,6 @@ tools/resize_shots.ps1
 
 # 个人主页（独立的 GitHub Pages 仓库 site/）
 /site/
+
+# Python 缓存
+__pycache__/
