@@ -24,7 +24,7 @@
   - **SVG 矢量**：每笔为变宽轮廓 path + 两端圆帽，纸色渐变底 + 点阵 / 横格线 pattern（或空白），荧光笔层 `mix-blend-mode:multiply` + `fill-opacity 0.52`（与画布渲染同序同几何，`Ink.halfWidths` 共用，任意放大不失真）→ `Download/素笺/<标题>-yyyyMMdd-HHmmss.svg`（`image/svg+xml`）；
   - **PDF 文档**：`android.graphics.pdf.PdfDocument` 生成，页面按画布比例适配 A4 长边（横图横页 / 竖图竖页、无白边；位图长边超过 2400px 先等比缩小以控制内存），单份导出即一页 → `Download/素笺/<标题>-yyyyMMdd-HHmmss.pdf`（`application/pdf`）；**手稿库多选批量 PDF 自动合并为一个多页 PDF**（空白手稿跳过，文件名为 `素笺手稿合集-<时间>.pdf`）；
   - **无损 JSON**：把原始手稿 JSON 原样写入 `Download/素笺/<标题>-yyyyMMdd-HHmmss.json`（`application/json`），保留全部点列、压感、笔色、粗细、工具、背景与视图设置，可在手稿库「导入」中单选 / 多选重新导入恢复（SAF，无需存储权限；兼容早期导出的 `.sujian` 文件）。
-- **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON；分享内容为**整页画布**（含整张纸张背景与全部笔迹，不是截图或笔迹裁剪图）或对应源文件；导出文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权，支持 `image/png` / `image/jpeg` / `image/webp` / `image/svg+xml` / `application/pdf` / `application/json`）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
+- **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON；分享内容为**整页画布**（含整张纸张背景与全部笔迹，不是截图或笔迹裁剪图）或对应源文件；分享文件直接以手稿标题命名（`<标题>.<扩展名>`，不加时间戳，`ShareProvider.query` 返回 `DISPLAY_NAME`/`SIZE`）；文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权，支持 `image/png` / `image/jpeg` / `image/webp` / `image/svg+xml` / `application/pdf` / `application/json`）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
 - **设备适配**：沉浸隐藏系统栏、挖孔全屏、`preferredDisplayModeId` 选最高刷新率（144Hz），省电模式切 60Hz 并关底纹 / 高光；横竖屏均自适应（顶栏标题限宽、工具弹层与右侧面板按屏宽收紧、弹层打开时暂隐 HUD 与选区条防遮挡）。
 - **快捷键**：Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Ctrl+Y；P/H/E/V/S；1/2/4；[ ]；T；0；F；+/-；Esc。
 

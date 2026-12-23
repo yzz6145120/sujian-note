@@ -2370,6 +2370,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "【分享到微信】\n"
                 + "· 菜单 ⋯ 或手稿卡片菜单 →「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON\n"
                 + "· 分享内容为整页画布（含纸张底纹与背景色）或对应源文件，不是截图或笔迹裁剪图\n"
+                + "· 分享文件以手稿标题命名（如「我的笔记.png」），不加时间戳\n"
+                + "· 分享文件以手稿标题命名（如「我的笔记.png」），不加时间戳\n"
                 + "· 已安装微信时直接进入微信发送界面；未安装时弹出系统分享选择器\n"
                 + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
                 + "【横竖屏】\n"
@@ -3839,7 +3841,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    final File f = writeShareText(json, safeName(title) + "-" + stampForFile() + ".json");
+                    final File f = writeShareText(json, shareFileName(title, "json"));
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
@@ -3872,10 +3874,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     } catch (Throwable ignored) {
                     }
                     if (pdf != null && pdf.length > 0) {
-                        f = writeShareBytes(pdf, safeName(title) + "-" + stampForFile() + ".pdf");
+                        f = writeShareBytes(pdf, shareFileName(title, "pdf"));
                     }
                 } else {
-                    f = writeShareBitmap(bmp, safeName(title) + "-" + stampForFile() + "." + Exporters.extOf(fmt), fmt);
+                    f = writeShareBitmap(bmp, shareFileName(title, Exporters.extOf(fmt)), fmt);
                     try {
                         bmp.recycle();
                     } catch (Throwable ignored) {
@@ -3912,7 +3914,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final File f = writeShareText(svg, safeName(title) + "-" + stampForFile() + ".svg");
+                final File f = writeShareText(svg, shareFileName(title, "svg"));
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
@@ -3947,10 +3949,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
                         float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
                         String svg = fr == null ? null : Ink.buildSvgFrame(nd.strokes, title, nd.paperStyle,
                                 nd.paperColor, fr[0], fr[1], fr[2], fr[3]);
-                        f = writeShareText(svg, safeName(title) + "-" + stampForFile() + ".svg");
+                        f = writeShareText(svg, shareFileName(title, "svg"));
                     } else if (fmt == Exporters.FMT_JSON) {
                         String json = store.exportJson(id);
-                        f = writeShareText(json, safeName(title) + "-" + stampForFile() + ".json");
+                        f = writeShareText(json, shareFileName(title, "json"));
                     } else {
                         float[] fr = Ink.pageFrame(nd.strokes, minPage[0], minPage[1]);
                         Bitmap bmp = null;
@@ -3965,10 +3967,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
                             if (fmt == Exporters.FMT_PDF) {
                                 byte[] pdf = Exporters.buildPdf(Collections.singletonList(bmp), title);
                                 if (pdf != null && pdf.length > 0) {
-                                    f = writeShareBytes(pdf, safeName(title) + "-" + stampForFile() + ".pdf");
+                                    f = writeShareBytes(pdf, shareFileName(title, "pdf"));
                                 }
                             } else {
-                                f = writeShareBitmap(bmp, safeName(title) + "-" + stampForFile() + "." + Exporters.extOf(fmt), fmt);
+                                f = writeShareBitmap(bmp, shareFileName(title, Exporters.extOf(fmt)), fmt);
                             }
                             try {
                                 bmp.recycle();
@@ -4161,6 +4163,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 });
             }
         }, "sujian-lossless-import").start();
+    }
+
+    /** 分享缓存文件名直接采用手稿文件名（标题）加扩展名，微信等接收方看到的就是手稿名。 */
+    private String shareFileName(String title, String ext) {
+        String t = title == null ? "" : title.trim();
+        if (t.isEmpty()) t = "素笺手稿";
+        return safeName(t) + "." + ext;
     }
 
     private String safeName(String s) {
