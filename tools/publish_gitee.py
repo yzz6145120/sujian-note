@@ -139,6 +139,21 @@ def ensure_repo(token, owner, name, description, homepage, private):
     return False, 'create failed (%s): %s | lookup (%s): %s' % (code, str(r)[:200], c2, str(r2)[:200])
 
 
+
+def make_public(token, owner, repo):
+    """尝试把仓库改为公开。Gitee 低安全评级账号会被拦截，返回 (ok, message)。"""
+    code, r = api('PATCH', '/repos/%s/%s' % (owner, repo), token,
+                  form={'name': repo, 'private': 'false'})
+    if code == 200 and isinstance(r, dict) and not r.get('private'):
+        return True, ''
+    if isinstance(r, dict):
+        err = r.get('error') or r.get('message') or r
+        msg = err if isinstance(err, str) else json.dumps(err, ensure_ascii=False)
+    else:
+        msg = str(r)
+    return False, '(%s) %s' % (code, msg[:300])
+
+
 def find_edge():
     for p in EDGE_CANDIDATES:
         if os.path.isfile(p):
@@ -243,6 +258,9 @@ def publish_site(token, me, args):
         log('  repo error:', info)
         return False
     log('  repo ready:', 'https://gitee.com/%s/%s' % (login, repo))
+    if isinstance(info, dict) and info.get('private'):
+        pok, pmsg = make_public(token, login, repo)
+        log('  set public:', 'ok' if pok else 'BLOCKED ' + pmsg)
 
     enc = urllib.parse.quote(token, safe='')
     url = 'https://%s:%s@gitee.com/%s/%s.git' % (login, enc, login, repo)
@@ -313,6 +331,9 @@ def publish_app(token, me, args):
         log('  repo error:', info)
         return False
     log('  repo ready:', 'https://gitee.com/%s/%s' % (login, repo))
+    if not args.app_private and isinstance(info, dict) and info.get('private'):
+        pok, pmsg = make_public(token, login, repo)
+        log('  set public:', 'ok' if pok else 'BLOCKED ' + pmsg)
 
     enc = urllib.parse.quote(token, safe='')
     url = 'https://%s:%s@gitee.com/%s/%s.git' % (login, enc, login, repo)
