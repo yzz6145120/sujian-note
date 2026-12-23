@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1200px; height: 630px; overflow: hidden; }
+  body {
+    position: relative;
+    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    color: #1f1e1b;
+    background-color: #f4eee1;
+    background-image:
+      radial-gradient(900px 420px at 88% -10%, rgba(217,165,33,.16), transparent 62%),
+      radial-gradient(760px 460px at -6% 108%, rgba(200,67,43,.10), transparent 62%),
+      radial-gradient(rgba(31,30,27,.11) 1.2px, transparent 1.5px);
+    background-size: auto, auto, 26px 26px;
+  }
+  .wm {
+    position: absolute;
+    right: -40px;
+    top: -70px;
+    font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+    font-weight: 700;
+    font-size: 560px;
+    line-height: 1;
+    color: rgba(31,30,27,.045);
+  }
+  .left {
+    position: absolute;
+    left: 76px;
+    top: 0;
+    bottom: 0;
+    width: 600px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .brand { display: flex; align-items: center; gap: 16px; margin-bottom: 30px; }
+  .seal {
+    width: 64px; height: 64px; border-radius: 16px;
+    display: grid; place-items: center;
+    font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+    font-weight: 700; font-size: 36px; color: #fff4e2;
+    background: linear-gradient(145deg, #d54e33, #b03a24);
+    box-shadow: 0 14px 24px -12px rgba(168,55,34,.75), inset 0 0 0 1px rgba(255,255,255,.22);
+  }
+  .brand-txt { font-size: 15px; letter-spacing: .32em; color: #77705f; font-weight: 600; }
+  .brand-txt b { display: block; font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif; font-size: 27px; letter-spacing: .06em; color: #1f1e1b; margin-bottom: 3px; }
+  h1 {
+    font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif;
+    font-size: 92px; font-weight: 700; line-height: 1.06; letter-spacing: .01em;
+  }
+  .line { width: 200px; height: 6px; border-radius: 6px; background: #c8432b; margin: 20px 0 22px; }
+  p.tag { font-family: "Noto Serif SC", "Songti SC", "STSong", "SimSun", serif; font-size: 36px; font-weight: 700; letter-spacing: .03em; line-height: 1.4; }
+  p.tag em { font-style: normal; color: #c8432b; }
+  p.sub { margin-top: 16px; font-size: 19px; line-height: 1.75; color: #55503f; letter-spacing: .02em; }
+  .chips { display: flex; gap: 10px; margin-top: 26px; }
+  .chips span { padding: 7px 16px; border-radius: 999px; border: 1px solid rgba(31,30,27,.2); font-size: 15px; color: #3e3a33; background: rgba(255,255,255,.45); letter-spacing: .04em; }
+  .right {
+    position: absolute;
+    right: 62px;
+    top: 84px;
+    width: 470px;
+  }
+  .sheet {
+    position: absolute; inset: 44px -26px -30px 40px;
+    border-radius: 20px; transform: rotate(5deg);
+    background: repeating-linear-gradient(180deg, transparent 0 25px, rgba(200,67,43,.2) 25px 26px), linear-gradient(160deg, #fdf9ef, #efe3cd);
+    border: 1px solid rgba(31,30,27,.12);
+    box-shadow: 0 26px 40px -26px rgba(74,52,24,.5);
+  }
+  .device {
+    position: relative;
+    padding: 12px;
+    border-radius: 26px;
+    background: linear-gradient(150deg, #2b2620, #14120f);
+    transform: rotate(-3deg);
+    box-shadow: 0 44px 60px -30px rgba(40,28,12,.6);
+  }
+  .device img { display: block; width: 100%; border-radius: 15px; }
+  .pal { position: absolute; right: -22px; bottom: -20px; display: flex; gap: 7px; padding: 11px 14px; border-radius: 999px; background: #1f1e1b; box-shadow: 0 14px 24px -14px rgba(0,0,0,.6); transform: rotate(-3deg); }
+  .pal i { width: 15px; height: 15px; border-radius: 50%; }
+  .pal i:nth-child(1){background:#1f1e1b; box-shadow: inset 0 0 0 2px rgba(255,255,255,.38);}
+  .pal i:nth-child(2){background:#c8432b;}
+  .pal i:nth-child(3){background:#27486b;}
+  .pal i:nth-child(4){background:#4c8a52;}
+  .pal i:nth-child(5){background:#d9a521;}
+  .foot { position: absolute; left: 76px; bottom: 34px; font-size: 14px; letter-spacing: .26em; color: #8a8172; }
+</style>
+</head>
+<body>
+  <div class="wm">笺</div>
+  <div class="left">
+    <div class="brand">
+      <div class="seal">笺</div>
+      <div class="brand-txt"><b>素笺 Sujian</b>落笔成笺 · 见字如面</div>
+    </div>
+    <h1>{{NAME}}</h1>
+    <div class="line"></div>
+    <p class="tag">把纸上的手写体验，<em>做到屏幕里</em>。</p>
+    <p class="sub">独立开发者 · 专注 Android 原生与手写交互<br>代表作「素笺」：为 OPPO Pad Mini 打造的 144Hz 压感手写笔记</p>
+    <div class="chips"><span>144Hz 压感跟手</span><span>6 种导出格式</span><span>纯 Java 零依赖</span></div>
+  </div>
+  <div class="right">
+    <div class="sheet"></div>
+    <div class="device"><img src="__SHOT__" alt=""></div>
+    <div class="pal"><i></i><i></i><i></i><i></i><i></i></div>
+  </div>
+  <div class="foot">PERSONAL SITE · GITHUB PAGES</div>
+</body>
+</html>
