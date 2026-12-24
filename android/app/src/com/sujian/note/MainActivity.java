@@ -3131,7 +3131,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.1.0 · 本地保存 · 不联网", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.2.0 · 本地保存 · 不联网", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);

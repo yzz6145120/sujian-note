@@ -1,7 +1,7 @@
 # 素笺（Sujian）· OPPO Pad Mini 手写笔记
 
 本地优先、零第三方依赖的原生 Android 手写笔记 App（纯 Java，无 Gradle / AndroidX / Kotlin）。
-包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.1.0 · 唯一权限 `VIBRATE`。
+包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.2.0 · 唯一权限 `VIBRATE`。
 
 ## 功能一览
 
@@ -58,7 +58,7 @@ tools/
 
 ```bash
 bash android/build_apk.sh
-# 产物: android/build/sujian-1.1.0.apk
+# 产物: android/build/sujian-1.2.0.apk
 ```
 
 构建链为「零 Gradle」手工流水线，需要以下本地工具（均不入库）：
@@ -81,7 +81,7 @@ bash android/build_apk.sh
 ```bash
 ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自带 adb，不在 PATH
 "$ADB" devices                                            # 确认设备在线
-"$ADB" install -r android/build/sujian-1.1.0.apk
+"$ADB" install -r android/build/sujian-1.2.0.apk
 "$ADB" shell am start -n com.sujian.note/.MainActivity
 ```
 
