@@ -1875,7 +1875,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 if (i > 0) blp.leftMargin = Ui.dpi(this, 8f);
                 b.setLayoutParams(blp);
                 b.setBackground(sel ? Ui.oval(0x26F06A4A, Ui.ACCENT, 1.5f * d) : Ui.oval(0x14FFFFFF, 0x33FFFFFF, 1f * d));
-                float dia = Math.min(26f, Ink.ER_R[i] * 0.62f);
+                float dia = Math.min(26f, Ink.ER_R[i] * 1.24f);
                 View dot = new View(this);
                 dot.setBackground(Ui.oval(0xFFF6F1E6, 0, 0));
                 b.addView(dot, new FrameLayout.LayoutParams(Ui.dpi(this, dia), Ui.dpi(this, dia), Gravity.CENTER));
@@ -2873,7 +2873,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 if (i > 0) blp.leftMargin = Ui.dpi(this, 8f);
                 b.setLayoutParams(blp);
                 b.setBackground(sel ? Ui.oval(0x26F06A4A, Ui.ACCENT, 1.5f * d) : Ui.oval(0x14FFFFFF, 0x33FFFFFF, 1f * d));
-                float dia = Math.min(28f, Ink.ER_R[i] * 0.62f);
+                float dia = Math.min(28f, Ink.ER_R[i] * 1.24f);
                 View dot = new View(this);
                 dot.setBackground(Ui.oval(0xFFF6F1E6, 0, 0));
                 b.addView(dot, new FrameLayout.LayoutParams(Ui.dpi(this, dia), Ui.dpi(this, dia), Gravity.CENTER));

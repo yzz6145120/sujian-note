@@ -35,7 +35,7 @@ public final class Ink {
 
     public static final float[] PEN_W = {2.2f, 4.4f, 8.8f};     // 画笔基准宽（世界单位）
     public static final float[] HL_W = {12f, 22f, 34f};          // 荧光笔宽
-    public static final float[] ER_R = {12f, 22f, 36f};          // 橡皮半径
+    public static final float[] ER_R = {6f, 11f, 18f};           // 橡皮半径（原 12/22/36 缩小 50%）
 
     public static final float HL_ALPHA = 0.52f;
     /** 笔锋：压感驱动宽度 + 非对称起收笔（起笔短促、收笔出锋）；最小值随落/抬笔压力自适应。 */
