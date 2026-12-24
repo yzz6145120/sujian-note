@@ -78,7 +78,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private ArrayList<Ink.Stroke> strokes = new ArrayList<>();
     private int tool = TOOL_PEN;
     private String penColor = Ink.PEN_COLORS[0], penCustom = null;
-    private int penSize = 0;
+    private int penSize = 1;
     private boolean penTaper = true;
     private String hlColor = Ink.HL_COLORS[0], hlCustom = null;
     private int hlSize = 0;
@@ -86,7 +86,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int eraserSize = 0;
     private boolean powerSave = false;
     private boolean hudVisible = true;
-    private int paperStyle = Ink.PAPER_DOT;
+    private int paperStyle = Ink.PAPER_RULED;
     private String paperColor = Ink.PAPER_DEFAULT;
 
     // ---------- 相机（lock 保护） ----------
@@ -1444,7 +1444,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (live == null) return;
         if (Ink.dist(sx, sy, lastSx, lastSy) < Ink.SAMPLE_MIN_DP * density) return;
         float p = pRaw <= 0.001f ? pSmooth : Ink.clampP(pRaw);
-        pSmooth = 0.3f * p + 0.7f * pSmooth;
+        // 压感平滑：加力跟手快、收力稍缓，既保留提按细节又不过冲抖动
+        pSmooth += (p - pSmooth) * (p > pSmooth ? 0.55f : 0.38f);
         float wx = toWorldX(sx), wy = toWorldY(sy);
         lastSx = sx;
         lastSy = sy;

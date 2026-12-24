@@ -53,7 +53,7 @@ public final class NoteStore {
 
         public String penColor = Ink.PEN_COLORS[0];
         public String penCustom = null;
-        public int penSize = 0;
+        public int penSize = 1;
         public boolean penTaper = true;
 
         public String hlColor = Ink.HL_COLORS[0];
@@ -67,7 +67,7 @@ public final class NoteStore {
         public boolean hudVisible = true;
 
         // 背景：0 点阵纸 / 1 横格线 / 2 空白 + 背景色（HEX）
-        public int paperStyle = Ink.PAPER_DOT;
+        public int paperStyle = Ink.PAPER_RULED;
         public String paperColor = Ink.PAPER_DEFAULT;
 
         public float vs = 0f;
@@ -282,7 +282,7 @@ public final class NoteStore {
             d.penColor = pen.optString("color", Ink.PEN_COLORS[0]);
             String c = pen.isNull("custom") ? null : pen.optString("custom", null);
             d.penCustom = (c == null || c.isEmpty()) ? null : c;
-            d.penSize = Ink.clampSize(pen.optInt("size", 0));
+            d.penSize = Ink.clampSize(pen.optInt("size", 1));
             d.penTaper = pen.optBoolean("taper", true);
         }
         JSONObject hl = o.optJSONObject("hl");
@@ -301,7 +301,7 @@ public final class NoteStore {
         d.hudVisible = o.optBoolean("hudVisible", true);
         JSONObject paper = o.optJSONObject("paper");
         if (paper != null) {
-            d.paperStyle = Ink.clampPaperStyle(paper.optInt("style", Ink.PAPER_DOT));
+            d.paperStyle = Ink.clampPaperStyle(paper.optInt("style", Ink.PAPER_RULED));
             d.paperColor = Ink.normPaperColor(paper.optString("color", Ink.PAPER_DEFAULT));
         }
         JSONObject v = o.optJSONObject("view");

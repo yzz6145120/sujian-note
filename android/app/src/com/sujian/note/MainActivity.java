@@ -2321,7 +2321,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         TextView body = text("", 12.5f, 0xFFCFC9BD);
         body.setLineSpacing(Ui.dp(this, 4f), 1f);
         body.setText("【手写笔】\n"
-                + "· 落笔即书写，抬笔成笔迹；压感变宽、可选笔锋\n"
+                + "· 落笔即书写，抬笔成笔迹；压感控制粗细，可选笔锋（起笔短促、收笔出锋，端部随压力自适应）\n"
                 + "· 用笔画一个闭合圈并停住约半秒（看到进度环）→ 自动切到选择并圈选圈内笔迹\n"
                 + "· 若不想触发圈选：在进度环走完前直接抬笔或移开笔尖即可，这一笔照常保留，不会丢失\n"
                 + "· 选择模式 / 橡皮模式下笔尖双击 → 回到画笔\n"
@@ -2364,7 +2364,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 均为整页画布（含纸张底纹、背景色与全部笔迹），PNG/JPG/WebP 2× 分辨率、长边 ≤3600px\n"
                 + "· 手稿库多选批量导出 PDF 时，自动合并为一个多页 PDF；空白手稿自动跳过\n\n"
                 + "【纸张 · 背景】\n"
-                + "· 菜单「纸张 · 背景」可选：点阵纸 / 横格线 / 空白（无底纹）\n"
+                + "· 新建手稿默认横格线 + 中号画笔；菜单「纸张 · 背景」可选：点阵纸 / 横格线 / 空白（无底纹）\n"
                 + "· 背景色提供 8 种浅色预设（宣纸 / 米白 / 纯白 / 淡青 / 淡粉 / 淡黄 / 护眼绿 / 灰蓝）+ 自定义取色\n"
                 + "· 背景随每份手稿单独保存；画布、缩略图与所有导出格式均保持一致\n\n"
                 + "【分享到微信】\n"

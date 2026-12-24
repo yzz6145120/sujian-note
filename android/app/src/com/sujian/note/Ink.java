@@ -38,7 +38,13 @@ public final class Ink {
     public static final float[] ER_R = {12f, 22f, 36f};          // 橡皮半径
 
     public static final float HL_ALPHA = 0.52f;
-    public static final float TAPER_LO = 0.07f;
+    /** 笔锋：压感驱动宽度 + 非对称起收笔（起笔短促、收笔出锋）；最小值随落/抬笔压力自适应。 */
+    public static final float TAPER_ENTRY_MIN = 0.55f;
+    public static final float TAPER_ENTRY_PRESS = 0.35f;
+    public static final float TAPER_ENTRY_POW = 0.85f;
+    public static final float TAPER_EXIT_MIN = 0.15f;
+    public static final float TAPER_EXIT_PRESS = 0.35f;
+    public static final float TAPER_EXIT_POW = 1.45f;
     public static final int TAPER_NONE = 0;
     public static final int TAPER_ON = 1;
     public static final int TAPER_START = 2;
@@ -333,19 +339,19 @@ public final class Ink {
     public static float widthAt(int type, int size, float p) {
         if (type == TYPE_HL) return HL_W[clampSize(size)];
         float pp = clampP(p);
-        return PEN_W[clampSize(size)] * (0.33f + 1.05f * (float) Math.pow(pp, 1.08f));
+        return PEN_W[clampSize(size)] * pressureGain(pp);
+    }
+
+    /** 压感→宽度增益：p=0 约 0.22 倍、p=1 约 1.14 倍，中段线性放大压感差异。 */
+    public static float pressureGain(float p) {
+        float pp = clampP(p);
+        return 0.22f + 0.92f * (float) Math.pow(pp, 1.18f);
     }
 
     public static float clampP(float p) {
         if (p < PEN_P_MIN) return PEN_P_MIN;
         if (p > 1f) return 1f;
         return p;
-    }
-
-    private static float smooth(float t) {
-        if (t <= 0f) return 0f;
-        if (t >= 1f) return 1f;
-        return t * t * (3f - 2f * t);
     }
 
     // ---------- 路径构建（变宽多边形 + 端帽） ----------
@@ -362,10 +368,16 @@ public final class Ink {
         } else {
             float base = PEN_W[clampSize(size)];
             for (int i = 0; i < n; i++) {
-                float p = pts[i * 3 + 2];
-                if (p < PEN_P_MIN) p = PEN_P_MIN;
-                if (p > 1f) p = 1f;
-                out[i] = base * (0.33f + 1.05f * (float) Math.pow(p, 1.08f)) * 0.5f;
+                out[i] = base * pressureGain(pts[i * 3 + 2]) * 0.5f;
+            }
+            // 轻量 1-2-1 平滑，压掉压力采样噪点但不抹平有意的提按变化
+            if (n >= 3) {
+                float prevOld = out[0];
+                for (int i = 1; i < n - 1; i++) {
+                    float curOld = out[i];
+                    out[i] = 0.25f * prevOld + 0.5f * curOld + 0.25f * out[i + 1];
+                    prevOld = curOld;
+                }
             }
             if ((tp & TAPER_ON) != 0 && n > 1) {
                 float[] cum = new float[n];
@@ -376,21 +388,28 @@ public final class Ink {
                     total += (float) Math.sqrt(dx * dx + dy * dy);
                     cum[i] = total;
                 }
-                if (total > 0.001f) {
-                    float taperLen = Math.min(base * 4.6f + 11f, total * 0.46f);
-                    if (taperLen > 0.0001f) {
-                        for (int i = 0; i < n; i++) {
-                            float ds = cum[i];
-                            float de = total - cum[i];
-                            float f = 1f;
-                            if ((tp & TAPER_START) != 0 && ds < taperLen) {
-                                f *= TAPER_LO + (1f - TAPER_LO) * smooth(ds / taperLen);
-                            }
-                            if ((tp & TAPER_END) != 0 && de < taperLen) {
-                                f *= TAPER_LO + (1f - TAPER_LO) * smooth(de / taperLen);
-                            }
-                            out[i] *= f;
+                // 点按 / 极短笔画不套笔锋，避免把顿点压成细针
+                if (total > 0.001f && total > base * 1.6f) {
+                    // 起笔短促（几乎保持压力宽度，仅轻收一下），收笔出锋（约 26% 长度上限），不再对称夹细两端
+                    float startLen = Math.min(total * 0.10f, base * 0.9f + 1.5f);
+                    float endLen = Math.min(total * 0.26f, base * 2.2f + 5f);
+                    float p0 = clampP(pts[2]);
+                    float p1 = clampP(pts[(n - 1) * 3 + 2]);
+                    float sLo = TAPER_ENTRY_MIN + TAPER_ENTRY_PRESS * p0;
+                    float eLo = TAPER_EXIT_MIN + TAPER_EXIT_PRESS * p1;
+                    for (int i = 0; i < n; i++) {
+                        float ds = cum[i];
+                        float de = total - ds;
+                        float f = 1f;
+                        if ((tp & TAPER_START) != 0 && ds < startLen) {
+                            float u = ds / startLen;
+                            f *= sLo + (1f - sLo) * (float) Math.pow(u, TAPER_ENTRY_POW);
                         }
+                        if ((tp & TAPER_END) != 0 && de < endLen) {
+                            float u = de / endLen;
+                            f *= eLo + (1f - eLo) * (1f - (float) Math.pow(1f - u, TAPER_EXIT_POW));
+                        }
+                        out[i] *= f;
                     }
                 }
             }
@@ -398,6 +417,77 @@ public final class Ink {
         for (int i = 0; i < n; i++) {
             if (out[i] < 0.2f) out[i] = 0.2f;
         }
+    }
+
+    /**
+     * 生成变宽轮廓所需的采样：把稀疏采样点按弧长细分成较密的点（步长约 1.8 世界单位，上限 600 点），
+     * 并带入每点的半宽；返回 {xs, ys, halfWidths}。荧光笔与单点走原始点。
+     * caps（长度 6）写入首尾端帽的 {x0,y0,r0,x1,y1,r1}，半径取原始首尾点半宽。
+     */
+    private static float[][] ribbon(float[] pts, int n, int type, int size, int tp, float[] caps) {
+        float[] w = new float[n];
+        halfWidths(pts, n, type, size, tp, w);
+        if (caps != null) {
+            caps[0] = pts[0];
+            caps[1] = pts[1];
+            caps[2] = w[0];
+            caps[3] = pts[(n - 1) * 3];
+            caps[4] = pts[(n - 1) * 3 + 1];
+            caps[5] = w[n - 1];
+        }
+        if (n == 1) {
+            return new float[][]{
+                    new float[]{pts[0]}, new float[]{pts[1]}, new float[]{w[0]}
+            };
+        }
+        if (type == TYPE_HL) {
+            float[] xs = new float[n];
+            float[] ys = new float[n];
+            for (int i = 0; i < n; i++) {
+                xs[i] = pts[i * 3];
+                ys[i] = pts[i * 3 + 1];
+            }
+            return new float[][]{xs, ys, w};
+        }
+        float[] cum = new float[n];
+        float total = 0f;
+        for (int i = 1; i < n; i++) {
+            float dx = pts[i * 3] - pts[(i - 1) * 3];
+            float dy = pts[i * 3 + 1] - pts[(i - 1) * 3 + 1];
+            total += (float) Math.sqrt(dx * dx + dy * dy);
+            cum[i] = total;
+        }
+        int m = n;
+        if (total > 0.0001f) {
+            int want = (int) Math.ceil(total / 1.8f) + 1;
+            if (want > m) m = want;
+            if (m > 600 && n <= 600) m = 600;
+        }
+        if (m <= n) {
+            float[] xs = new float[n];
+            float[] ys = new float[n];
+            for (int i = 0; i < n; i++) {
+                xs[i] = pts[i * 3];
+                ys[i] = pts[i * 3 + 1];
+            }
+            return new float[][]{xs, ys, w};
+        }
+        float[] xs = new float[m];
+        float[] ys = new float[m];
+        float[] hw = new float[m];
+        int seg = 0;
+        for (int k = 0; k < m; k++) {
+            float dist = total * k / (float) (m - 1);
+            while (seg < n - 2 && cum[seg + 1] < dist) seg++;
+            float segLen = cum[seg + 1] - cum[seg];
+            float t = segLen > 1e-6f ? (dist - cum[seg]) / segLen : 0f;
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            xs[k] = pts[seg * 3] + (pts[(seg + 1) * 3] - pts[seg * 3]) * t;
+            ys[k] = pts[seg * 3 + 1] + (pts[(seg + 1) * 3 + 1] - pts[seg * 3 + 1]) * t;
+            hw[k] = w[seg] + (w[seg + 1] - w[seg]) * t;
+        }
+        return new float[][]{xs, ys, hw};
     }
 
     public static void buildPath(Path out, float[] pts, int n, int type, int size, int tp, float[] caps) {
@@ -408,29 +498,23 @@ public final class Ink {
             }
             return;
         }
-        float[] w = new float[n];
-        halfWidths(pts, n, type, size, tp, w);
-        if (caps != null) {
-            caps[0] = pts[0];
-            caps[1] = pts[1];
-            caps[2] = w[0];
-            caps[3] = pts[(n - 1) * 3];
-            caps[4] = pts[(n - 1) * 3 + 1];
-            caps[5] = w[Math.max(0, n - 1)];
-        }
+        float[][] d = ribbon(pts, n, type, size, tp, caps);
         if (n == 1) return;
-
-        float[] lx = new float[n];
-        float[] ly = new float[n];
-        float[] rx = new float[n];
-        float[] ry = new float[n];
-        for (int i = 0; i < n; i++) {
-            float x = pts[i * 3];
-            float y = pts[i * 3 + 1];
+        float[] xs = d[0];
+        float[] ys = d[1];
+        float[] w = d[2];
+        int m = xs.length;
+        float[] lx = new float[m];
+        float[] ly = new float[m];
+        float[] rx = new float[m];
+        float[] ry = new float[m];
+        for (int i = 0; i < m; i++) {
+            float x = xs[i];
+            float y = ys[i];
             int i0 = Math.max(0, i - 1);
-            int i1 = Math.min(n - 1, i + 1);
-            float dx = pts[i1 * 3] - pts[i0 * 3];
-            float dy = pts[i1 * 3 + 1] - pts[i0 * 3 + 1];
+            int i1 = Math.min(m - 1, i + 1);
+            float dx = xs[i1] - xs[i0];
+            float dy = ys[i1] - ys[i0];
             float len = (float) Math.sqrt(dx * dx + dy * dy);
             if (len < 1e-6f) {
                 dx = 1f;
@@ -445,8 +529,8 @@ public final class Ink {
             ry[i] = y - ny * w[i];
         }
         out.moveTo(lx[0], ly[0]);
-        for (int i = 1; i < n; i++) out.lineTo(lx[i], ly[i]);
-        for (int i = n - 1; i >= 0; i--) out.lineTo(rx[i], ry[i]);
+        for (int i = 1; i < m; i++) out.lineTo(lx[i], ly[i]);
+        for (int i = m - 1; i >= 0; i--) out.lineTo(rx[i], ry[i]);
         out.close();
     }
 
@@ -514,19 +598,22 @@ public final class Ink {
      */
     public static String svgPathData(float[] pts, int n, int type, int size, int tp) {
         if (n < 2 || pts == null) return null;
-        float[] w = new float[n];
-        halfWidths(pts, n, type, size, tp, w);
-        float[] lx = new float[n];
-        float[] ly = new float[n];
-        float[] rx = new float[n];
-        float[] ry = new float[n];
-        for (int i = 0; i < n; i++) {
-            float x = pts[i * 3];
-            float y = pts[i * 3 + 1];
+        float[][] d = ribbon(pts, n, type, size, tp, null);
+        float[] xs = d[0];
+        float[] ys = d[1];
+        float[] w = d[2];
+        int m = xs.length;
+        float[] lx = new float[m];
+        float[] ly = new float[m];
+        float[] rx = new float[m];
+        float[] ry = new float[m];
+        for (int i = 0; i < m; i++) {
+            float x = xs[i];
+            float y = ys[i];
             int i0 = Math.max(0, i - 1);
-            int i1 = Math.min(n - 1, i + 1);
-            float dx = pts[i1 * 3] - pts[i0 * 3];
-            float dy = pts[i1 * 3 + 1] - pts[i0 * 3 + 1];
+            int i1 = Math.min(m - 1, i + 1);
+            float dx = xs[i1] - xs[i0];
+            float dy = ys[i1] - ys[i0];
             float len = (float) Math.sqrt(dx * dx + dy * dy);
             if (len < 1e-6f) {
                 dx = 1f;
@@ -540,10 +627,10 @@ public final class Ink {
             rx[i] = x - nx * w[i];
             ry[i] = y - ny * w[i];
         }
-        StringBuilder sb = new StringBuilder(n * 26 + 16);
+        StringBuilder sb = new StringBuilder(m * 24 + 16);
         sb.append('M').append(svgN(lx[0])).append(' ').append(svgN(ly[0]));
-        for (int i = 1; i < n; i++) sb.append('L').append(svgN(lx[i])).append(' ').append(svgN(ly[i]));
-        for (int i = n - 1; i >= 0; i--) sb.append('L').append(svgN(rx[i])).append(' ').append(svgN(ry[i]));
+        for (int i = 1; i < m; i++) sb.append('L').append(svgN(lx[i])).append(' ').append(svgN(ly[i]));
+        for (int i = m - 1; i >= 0; i--) sb.append('L').append(svgN(rx[i])).append(' ').append(svgN(ry[i]));
         sb.append('Z');
         return sb.toString();
     }
