@@ -1,7 +1,7 @@
 # 素笺（Sujian）· OPPO Pad Mini 手写笔记
 
 本地优先、零第三方依赖的原生 Android 手写笔记 App（纯 Java，无 Gradle / AndroidX / Kotlin）。
-包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.2.0 · 唯一权限 `VIBRATE`。
+包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.2.1 · 唯一权限 `VIBRATE`。
 
 ## 功能一览
 
@@ -12,7 +12,7 @@
 - **橡皮**：局部擦除（胶囊杀点拆段）与整笔擦除，3 档半径（6/11/18），连续擦除一步撤销；橡皮模式下笔尖悬停 / 擦除时显示圆形落点指示环（直径 = 实际擦除范围，整笔擦除为虚线环），按住侧键悬空同样显示；橡皮模式下笔尖双击回到画笔。
 - **选择**：套索圈选；闭合圈停住 520ms 自动切选择并圈中笔迹（若未停住就抬笔或移开笔尖，则不触发，**该笔照常保留**不丢笔）；拖动移动；**选区四角显示缩放手柄，拖动任意手柄以对角为锚点等比缩放**；工具面板 / 菜单另有「缩小 80% / 放大 125%」按钮；改色、复制（+22 偏移）、删除；笔尖双击回画笔。
 - **顶部工具栏**：屏幕最上方 4 个工具键（画笔 / 荧光笔 / 橡皮 / 选择）。单击未选中的工具键直接切换；再次单击当前已选中的工具键，才在其下方展开二级菜单（颜色 / 粗细 / 笔锋 / 橡皮大小与模式 / 选区操作）。
-- **手写笔侧键（笔身按钮）**：按住侧键落笔 / 书写中途按下 = 临时橡皮（松开即停，不改工具栏）；悬空单击 = 画笔（或荧光笔）↔ 橡皮切换；悬空双击 = 画笔在红色（朱砂 `#c8432b`）与黑色（墨黑 `#1f1e1b`）之间切换（橡皮 / 选择下先切回画笔），荧光笔双击切换上一个荧光色。同时兼容 `MotionEvent` 的 `BUTTON_STYLUS_*`、Android 14+ 的 `KEYCODE_STYLUS_BUTTON_*` 与 OPPO Pencil 3 的按键 `KEY_F21`（Android 16+ `KEYCODE_F21 = 334`，并兼容 F22~F24）。
+- **手写笔侧键（笔身按钮）**：按住侧键落笔 / 书写中途按下 = 临时橡皮（松开即停，不改工具栏；临时擦除期间工具坞橡皮图标同步高亮，松手恢复画笔；侧键 KeyEvent 抬起丢失时由悬停/触控按键态兜底释放，不会卡在橡皮）；悬空单击 = 画笔（或荧光笔）↔ 橡皮切换；悬空双击 = 画笔在红色（朱砂 `#c8432b`）与黑色（墨黑 `#1f1e1b`）之间切换（橡皮 / 选择下先切回画笔），荧光笔双击切换上一个荧光色。同时兼容 `MotionEvent` 的 `BUTTON_STYLUS_*`、Android 14+ 的 `KEYCODE_STYLUS_BUTTON_*` 与 OPPO Pencil 3 的按键 `KEY_F21`（Android 16+ `KEYCODE_F21 = 334`，并兼容 F22~F24）。
 - **手势**：双指轻触撤销、手掌抑制、单指轻点在非选择模式无动作。
 - **历史**：快照式 50 步撤销 / 重做。
 - **手稿库**：`filesDir/notes/<id>.json`（v2 原子写 `.tmp` + sync + rename）、缩略图 PNG、新建 / 重命名 / 复制 / 删除、旧 prefs 数据迁移；支持批量管理（进入选择模式 / 长按卡片进入，多选、全选、批量导出（PNG / JPG / WebP / SVG / 合并 PDF / JSON）、批量复制、批量删除）。
@@ -58,7 +58,7 @@ tools/
 
 ```bash
 bash android/build_apk.sh
-# 产物: android/build/sujian-1.2.0.apk
+# 产物: android/build/sujian-1.2.1.apk
 ```
 
 构建链为「零 Gradle」手工流水线，需要以下本地工具（均不入库）：
@@ -81,7 +81,7 @@ bash android/build_apk.sh
 ```bash
 ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自带 adb，不在 PATH
 "$ADB" devices                                            # 确认设备在线
-"$ADB" install -r android/build/sujian-1.2.0.apk
+"$ADB" install -r android/build/sujian-1.2.1.apk
 "$ADB" shell am start -n com.sujian.note/.MainActivity
 ```
 

@@ -248,6 +248,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     public volatile int hudBtnCount;
     public volatile int hudSigSeq;
     private int lastTouchBtnState;
+    /** 本次落笔的 MotionEvent 是否携带侧键按下状态（用于在 KeyEvent 抬起丢失时用触控事件兜底松开）。 */
+    private boolean penSawBtnState;
     private long fpsWindow;
     private int frameCount, evtCount;
 
@@ -867,7 +869,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     /** 侧键是否处于按住状态（MotionEvent buttonState 或 KEYCODE_STYLUS_BUTTON_* / F21 按下）。需持有 lock。 */
     private boolean btnHeldLocked(MotionEvent ev) {
-        return hasStylusButton(ev) || btnKeyDown;
+        // 笔的 MotionEvent 若携带侧键状态，则以触控流为准，避免 KeyEvent 抬起丢失后一直卡在按下
+        return hasStylusButton(ev) || (btnKeyDown && !penSawBtnState);
     }
 
     /** 记录带按键状态的 MotionEvent（侧键按住书写 / 悬停按键 / 笔橡皮）。 */
@@ -929,6 +932,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                         live = null;
                         penDown = false;
                         penPointerId = -1;
+                        fireTool();
                         hapticLocked(2);
                     } else if (!btnConsumed && held < BTN_LONG_MS) {
                         handleBtnClickLocked(now);
@@ -996,9 +1000,30 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     if (btn) {
                         hoverBtnDownTime = now;
                     } else {
-                        // KeyEvent 通道已处理过的同一次按压（或正在书写/擦除）不再重复触发点击
-                        if (!btnConsumed && !btnKeyDown && !penDown && now - hoverBtnDownTime < BTN_LONG_MS
+                        if (btnKeyDown) {
+                            // 侧键 KeyEvent 抬起丢失：悬停按键态已显示松开，主动结束按住态与临时橡皮
+                            long held = now - btnKeyDownTime;
+                            btnKeyDown = false;
+                            boolean temp = btnTempErase || (penEraseMode && tool != TOOL_ERASER);
+                            if (!penDown && (temp || erasing)) {
+                                btnTempErase = false;
+                                if (tool != TOOL_ERASER) penEraseMode = false;
+                                if (erasing) {
+                                    erasing = false;
+                                    pendingSnap = null;
+                                    notifyContentLocked();
+                                }
+                                live = null;
+                                penPointerId = -1;
+                                if (temp) fireTool();
+                                hapticLocked(2);
+                            } else if (!btnConsumed && held < BTN_LONG_MS) {
+                                handleBtnClickLocked(now);
+                            }
+                            btnConsumed = false;
+                        } else if (!btnConsumed && !penDown && now - hoverBtnDownTime < BTN_LONG_MS
                                 && now - btnKeySeenTime > 600) {
+                            // KeyEvent 通道已处理过的同一次按压（或正在书写/擦除）不再重复触发点击
                             handleBtnClickLocked(now);
                         }
                     }
@@ -1088,6 +1113,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         pendingSnap = Ink.strokesToJsonString(strokes);
         eraseAtPoint(eraseLastWx, eraseLastWy);
         hapticLocked(3);
+        fireTool();
         dirty = true;
         lock.notifyAll();
     }
@@ -1116,6 +1142,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (hasWindowFocus) return;
         synchronized (lock) {
             boolean dirtyNow = penDown || erasing || btnKeyDown || hoverActive || btnTempErase;
+            boolean wasTemp = btnTempErase || (penEraseMode && tool != TOOL_ERASER);
             penDown = false;
             penPointerId = -1;
             erasing = false;
@@ -1123,10 +1150,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             btnTempErase = false;
             penEraseMode = false;
             btnConsumed = false;
+            penSawBtnState = false;
             hoverActive = false;
             hoverBtnState = false;
             live = null;
             pendingSnap = null;
+            if (wasTemp) fireTool();
             if (dirtyNow) {
                 dirty = true;
                 lock.notifyAll();
@@ -1185,6 +1214,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             hoverActive = false;
             penDown = true;
             penPointerId = pid;
+            penSawBtnState = hasStylusButton(ev);
             boolean btn = btnHeldLocked(ev);
             if (btn) btnConsumed = true;
             btnTempErase = btn && tt != MotionEvent.TOOL_TYPE_ERASER && tool != TOOL_ERASER;
@@ -1355,6 +1385,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             if (btnTempErase && !btn) {
                 // 侧键松开：结束临时橡皮（本次抬笔前不再书写）
                 btnTempErase = false;
+                if (penSawBtnState) btnKeyDown = false;
                 if (tool != TOOL_ERASER && erasing) {
                     erasing = false;
                     penEraseMode = false;
@@ -1362,6 +1393,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     notifyContentLocked();
                     penDown = false;
                     penPointerId = -1;
+                    fireTool();
+                    hapticLocked(2);
                     dirty = true;
                     lock.notifyAll();
                     return;
@@ -1462,10 +1495,15 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (penDown && pid == penPointerId) {
             float p = ev.getPressure(idx);
             if (p <= 0.001f) p = pSmooth > 0 ? pSmooth : 0.5f;
+            boolean wasTemp = btnTempErase || (penEraseMode && tool != TOOL_ERASER);
             stylusMoveSample(ev.getX(idx), ev.getY(idx), p, now);
             stylusUpLocked(now);
             penDown = false;
             penPointerId = -1;
+            penSawBtnState = false;
+            btnTempErase = false;
+            if (tool != TOOL_ERASER) penEraseMode = false;
+            if (wasTemp) fireTool();
         } else if (!isPenType(tt)) {
             fingerUp(pid, now);
         }
@@ -1534,12 +1572,13 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     private void onCancel() {
+        boolean wasTemp = btnTempErase || (penEraseMode && tool != TOOL_ERASER);
+        btnTempErase = false;
+        penEraseMode = false;
+        penSawBtnState = false;
+        erasing = false;
+        if (wasTemp) fireTool();
         if (penDown) {
-            btnTempErase = false;
-            penEraseMode = false;
-            if (erasing) {
-                erasing = false;
-            }
             if (selDragActive || selDragPending) {
                 restoreSelOriginalLocked();
             }
@@ -2363,6 +2402,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     public int getTool() {
+        return tool;
+    }
+
+    /** 工具坞高亮用：临时橡皮（按住侧键 / 笔尾橡皮）擦除期间显示橡皮，松手恢复画笔。 */
+    public int getDockTool() {
+        if (tool != TOOL_ERASER && (btnTempErase || penEraseMode)) return TOOL_ERASER;
         return tool;
     }
 

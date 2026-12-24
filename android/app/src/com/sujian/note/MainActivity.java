@@ -1595,7 +1595,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     private void updateDock() {
         if (dock == null) return;
-        int tool = nv.getTool();
+        int tool = nv.getDockTool();
         for (int i = 0; i < 4; i++) {
             boolean sel = i == tool;
             toolIcons[i].setImageDrawable(Ui.icon(this, TOOL_RES[i], sel ? Ui.ACCENT : Ui.TEXT_MAIN));
@@ -2346,7 +2346,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 弹层打开时再点同一工具键、点空白处、按返回键或 Esc 关闭；点其他工具键直接切换并收起\n\n"
                 + "【橡皮】\n"
                 + "· 选中橡皮后，笔尖悬停处会显示圆形落点指示环（直径 = 实际擦除范围；整笔擦除为虚线环）\n"
-                + "· 按住侧键悬空或按住侧键书写时，指示环会实时跟随擦除位置\n"
+                + "· 按住侧键悬空或按住侧键书写时，指示环会实时跟随擦除位置，工具坞橡皮图标同步高亮，松手即恢复\n"
                 + "· 局部擦除：擦过的地方切开笔迹，保留两侧（实线环）\n"
                 + "· 整笔擦除：碰到任意一点即删除整笔（虚线环）\n\n"
                 + "【手指】\n"
@@ -3131,7 +3131,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.2.0 · 本地保存 · 不联网", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.2.1 · 本地保存 · 不联网", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
