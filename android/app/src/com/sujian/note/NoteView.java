@@ -3424,6 +3424,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         final OcrFrame frame;
         final long seq;
         final boolean cursive;
+        final List<Ink.Stroke> candOut;
         synchronized (lock) {
             if (!autoBeautify) {
                 hudOcrDueAt = 0;
@@ -3504,6 +3505,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 hudOcrInfo = "渲染墨迹位图失败";
                 return;
             }
+            candOut = cand;
             autoRunning = true;
             cursive = cursiveOcr;
             hudOcrDueAt = 0;
@@ -3517,7 +3519,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             ensureAutoOcrExec().submit(new Runnable() {
                 @Override
                 public void run() {
-                    final HandwritingOcr.Result r = HandwritingOcr.recognize(ctx, frame.bmp, cursive);
+                    final HandwritingOcr.Result r = HandwritingOcr.recognize(ctx, frame.bmp, cursive, candOut, frame.x0, frame.y0, frame.scale);
                     try {
                         frame.bmp.recycle();
                     } catch (Throwable ignored) {

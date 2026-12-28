@@ -176,11 +176,25 @@ public final class HandwritingOcr {
      * cursive = true 用连笔（草书）宽容档参数。必须在工作线程调用；从不抛异常，所有失败都包成 Result.fail。
      */
     public static Result recognize(Context ctx, Bitmap ink, boolean cursive) {
+        return recognize(ctx, ink, cursive, null, 0f, 0f, 1f);
+    }
+
+    /**
+     * 同上，并附带生成这张位图的原始笔迹：英文行会用「笔画序列」模型（{@link EnInkOcr}）再认一遍并与位图结果择优。
+     *
+     * @param strokes    生成位图的普通笔迹（世界坐标，可为 null = 只用位图识别）
+     * @param frameX0    位图左上角对应的世界 x（OcrFrame.x0）
+     * @param frameY0    位图左上角对应的世界 y（OcrFrame.y0）
+     * @param frameScale 世界 → 位图像素的缩放（OcrFrame.scale）
+     */
+    public static Result recognize(Context ctx, Bitmap ink, boolean cursive, List<Ink.Stroke> strokes,
+                                   float frameX0, float frameY0, float frameScale) {
         if (ctx == null || ink == null || ink.isRecycled()) return Result.fail("画布为空，无法识别", 0);
         long t0 = System.currentTimeMillis();
         try {
             ensureEngine(ctx);
-            return runOcr(ink, t0, cursive ? Params.CURSIVE : Params.NORMAL);
+            return runOcr(ctx, ink, t0, cursive ? Params.CURSIVE : Params.NORMAL,
+                    toPxStrokes(strokes, frameX0, frameY0, frameScale));
         } catch (OutOfMemoryError e) {
             return Result.fail("内存不足：手稿内容太多，换小一点的页面再试", System.currentTimeMillis() - t0);
         } catch (Throwable t) {
@@ -251,6 +265,11 @@ public final class HandwritingOcr {
                 SpellFix.ensure(ctx);
             } catch (Throwable ignored) {
             }
+            // 英文笔画模型（en_US encoder/decoder）后台加载：英文行识别用，不阻塞首次位图识别
+            try {
+                EnInkOcr.warmUp(ctx);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -291,7 +310,68 @@ public final class HandwritingOcr {
 
     // ---------- 识别主流程 ----------
 
-    private static Result runOcr(Bitmap ink, long t0, Params p) throws Exception {
+    /** 把世界坐标笔迹换算到位图像素坐标（x, y, p 三元组，保持落笔先后顺序）。 */
+    private static float[][] toPxStrokes(List<Ink.Stroke> strokes, float x0, float y0, float scale) {
+        if (strokes == null || strokes.isEmpty() || !(scale > 0f)) return null;
+        List<float[]> out = new ArrayList<>();
+        for (Ink.Stroke st : strokes) {
+            if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0 || st.pts == null) continue;
+            int n = Math.min(st.n, st.pts.length / 3);
+            if (n <= 0) continue;
+            float[] a = new float[n * 3];
+            for (int i = 0; i < n; i++) {
+                a[i * 3] = (st.pts[i * 3] - x0) * scale;
+                a[i * 3 + 1] = (st.pts[i * 3 + 1] - y0) * scale;
+                a[i * 3 + 2] = st.pts[i * 3 + 2];
+            }
+            out.add(a);
+        }
+        return out.isEmpty() ? null : out.toArray(new float[0][]);
+    }
+
+    /** 英文行：笔画序列模型重认后与位图结果择优（中文行、纯数字/符号行不动）。 */
+    private static Rec mergeEn(Context ctx, Rec pp, int[] box, float[][] strokesPx) {
+        EnInkOcr.LineResult er = EnInkOcr.recognizeLine(ctx, strokesPx, box);
+        if (er == null || er.text.isEmpty() || er.conf < EnInkOcr.MIN_CONF) return pp;
+        if (pp.has()) {
+            // 位图结果已经含中文：不替换
+            if (hasCjk(pp.text)) return pp;
+            boolean latin = true;
+            boolean letter = false;
+            for (int i = 0; i < pp.text.length(); i++) {
+                char c = pp.text.charAt(i);
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) letter = true;
+                else if (c >= 0x2E80 || c == ' ' || (c >= '0' && c <= '9')) {
+                    if (c >= 0x2E80) latin = false;
+                } else latin = false;
+            }
+            if (!latin || !letter) return pp;
+        }
+        if (!pp.has()) {
+            // 位图没认出来：笔画模型结果要么够可信，要么是词表里的词才采用
+            if (er.conf < 0.55f && SpellFix.dictReady() && SpellFix.hasUnknownToken(er.text)) return pp;
+            Rec r = new Rec();
+            r.text = er.text;
+            r.raw = er.text;
+            r.conf = er.conf;
+            r.low = er.conf < 0.75f;
+            r.note = "EN " + fmt2(er.conf) + (pp.raw.isEmpty() ? "" : " ← 位图 " + clip(pp.raw) + "@" + fmt2(pp.conf));
+            return r;
+        }
+        // 英文行两者都有结果：笔画模型置信度不差于位图结果（允许 0.10 差距）就采用
+        if (er.conf >= pp.conf - 0.10f) {
+            Rec r = new Rec();
+            r.text = er.text;
+            r.raw = er.text;
+            r.conf = er.conf;
+            r.low = er.conf < 0.75f;
+            r.note = "EN " + fmt2(er.conf) + " · 位图 " + clip(pp.text) + " " + fmt2(pp.conf);
+            return r;
+        }
+        return pp;
+    }
+
+    private static Result runOcr(Context ctx, Bitmap ink, long t0, Params p, float[][] strokesPx) throws Exception {
         final int W = ink.getWidth();
         final int H = ink.getHeight();
         if (W < 4 || H < 4) return Result.fail("画布太小，无法识别", System.currentTimeMillis() - t0);
@@ -328,6 +408,18 @@ public final class HandwritingOcr {
             int[] b = lines.get(i);
             recs[i] = recBoxes(ink, b[0], b[1], b[2], b[3], mask, W, H, p);
             trace.add(traceOf(i + 1, recs[i]));
+        }
+        // 3b) 英文行：用笔画序列模型（EnInkOcr）再认一遍，与位图结果择优（中文行不动）
+        if (strokesPx != null && strokesPx.length > 0) {
+            for (int i = 0; i < m; i++) {
+                int[] b = lines.get(i);
+                if (hasCjk(recs[i].text) || hasCjk(recs[i].raw)) continue;
+                Rec merged = mergeEn(ctx, recs[i], b, strokesPx);
+                if (merged != recs[i]) {
+                    recs[i] = merged;
+                    trace.set(i, traceOf(i + 1, recs[i]));
+                }
+            }
         }
 
         // 4) 「二」「三」「王」「言」这类由多条平行横画组成的字，行投影会把每条横切成独立的矮行，
