@@ -93,6 +93,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private String paperColor = Ink.PAPER_DEFAULT;
     private boolean shapeSnap = true;      // 停笔图形规整
     private boolean autoBeautify = false;  // 停笔逐行美化（自动识别替换）
+    private boolean cursiveOcr = false;    // 连笔 / 草书识别（宽容档参数）
 
     // ---------- 相机（lock 保护） ----------
     private float vs, vtx, vty;
@@ -265,6 +266,15 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     public volatile String hudBtnSig = "—";
     public volatile int hudBtnCount;
     public volatile int hudSigSeq;
+    // 停笔识别过程（HUD「识别 OCR」区块显示；识别线程 / 主线程都会写）
+    public volatile String hudOcrStage = "待机";   // 当前 / 最近阶段：待机 / 等待停笔 / 识别中 / 完成 / 未识别 / 跳过 / 出错 / 已取消
+    public volatile String hudOcrInfo = "";        // 阶段细节（行带、位图、耗时、替换行数、错误等）
+    public volatile String hudOcrText = "";        // 最近一次识别出的文字（换行并成空格，超长截断）
+    public volatile String hudOcrFix = "";         // 最近一次拼写纠正（形如 "he1lo → hello"，最多 3 条）
+    public volatile String hudOcrTrace = "";       // 逐段识别过程（每行 "编号 置信度 文字 · 过程说明"，行间换行）
+    public volatile long hudOcrDueAt;              // 等待停笔的到点时刻（uptimeMillis；0 = 不在等待）
+    public volatile int hudOcrCount;               // 已完成的识别次数
+    private static final int HUD_OCR_TEXT_MAX = 120;
     private int lastTouchBtnState;
     /** 本次落笔的 MotionEvent 是否携带侧键按下状态（用于在 KeyEvent 抬起丢失时用触控事件兜底松开）。 */
     private boolean penSawBtnState;
@@ -2256,6 +2266,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         d.hudVisible = hudVisible;
         d.shapeSnap = shapeSnap;
         d.autoBeautify = autoBeautify;
+        d.cursiveOcr = cursiveOcr;
         d.paperStyle = paperStyle;
         d.paperColor = paperColor;
         d.vs = vs;
@@ -2396,8 +2407,11 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             hudVisible = n.hudVisible;
             shapeSnap = n.shapeSnap;
             autoBeautify = n.autoBeautify;
+            cursiveOcr = n.cursiveOcr;
             lastInkStrokeId = -1;
             cancelAutoBeautifyLocked();
+            hudOcrCount = 0;
+            hudOcrIdleLocked();
             paperStyle = Ink.clampPaperStyle(n.paperStyle);
             paperColor = Ink.normPaperColor(n.paperColor);
             if (n.vs > 0f && n.vs >= vsMin && n.vs <= vsMax) {
@@ -3297,10 +3311,30 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         synchronized (lock) {
             autoBeautify = on;
             cancelAutoBeautifyLocked();
+            hudOcrIdleLocked();
             markUnsavedLocked();
             scheduleSaveLocked();
         }
         toastLocked(on ? "停笔逐行美化已开启：写完一行停不到 1 秒，自动替换为楷体" : "停笔逐行美化已关闭");
+    }
+
+    public boolean isCursiveOcr() {
+        synchronized (lock) {
+            return cursiveOcr;
+        }
+    }
+
+    public void setCursiveOcr(boolean on) {
+        synchronized (lock) {
+            cursiveOcr = on;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            if (hudOcrDueAt == 0 && ("待机".equals(hudOcrStage) || "完成".equals(hudOcrStage))) {
+                hudOcrInfo = (autoBeautify ? "已开启 · " : "") + (on ? "连笔档（宽容切行 / 不切高）" : "标准档");
+            }
+        }
+        toastLocked(on ? "连笔 / 草书识别已开启：放宽切行、不切高行、补白更宽、阈值更松、认不出时按词重试"
+                : "连笔 / 草书识别已关闭：恢复标准档（工整手写 / 中文更准）");
     }
 
     public boolean isAutoBeautifyBusy() {
@@ -3320,13 +3354,41 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void cancelAutoBeautifyLocked() {
         mainH.removeCallbacks(autoBeautifyRunnable);
         autoSeq++;
+        hudOcrDueAt = 0;
+        if ("等待停笔".equals(hudOcrStage)) {
+            hudOcrStage = "待机";
+            hudOcrInfo = autoBeautify ? "已开启 · 等下一笔" : "停笔逐行美化 · 关";
+        }
     }
 
     private void scheduleAutoBeautifyLocked() {
         mainH.removeCallbacks(autoBeautifyRunnable);
         autoSeq++;
-        if (!autoBeautify || lastInkStrokeId < 0) return;
+        if (!autoBeautify || lastInkStrokeId < 0) {
+            hudOcrDueAt = 0;
+            if (!autoBeautify) {
+                hudOcrStage = "待机";
+                hudOcrInfo = "停笔逐行美化 · 关";
+            } else if ("等待停笔".equals(hudOcrStage)) {
+                hudOcrStage = "待机";
+                hudOcrInfo = "已开启 · 等下一笔普通笔迹";
+            }
+            return;
+        }
+        hudOcrDueAt = SystemClock.uptimeMillis() + AUTO_BEAUTIFY_MS;
+        hudOcrStage = "等待停笔";
+        hudOcrInfo = "最新一笔抬起 · 停 0.9s 后识别";
         mainH.postDelayed(autoBeautifyRunnable, AUTO_BEAUTIFY_MS);
+    }
+
+    /** 停笔识别回到空闲状态（同时刷新 HUD 字段）。需持有 lock。 */
+    private void hudOcrIdleLocked() {
+        hudOcrDueAt = 0;
+        hudOcrStage = "待机";
+        hudOcrInfo = autoBeautify ? "已开启 · 写完停 0.9s 自动识别" : "停笔逐行美化 · 关";
+        hudOcrText = "";
+        hudOcrFix = "";
+        hudOcrTrace = "";
     }
 
     private ExecutorService ensureAutoOcrExec() {
@@ -3340,10 +3402,20 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void onAutoBeautifyFire() {
         final OcrFrame frame;
         final long seq;
+        final boolean cursive;
         synchronized (lock) {
-            if (!autoBeautify) return;
-            if (penDown) return;
+            if (!autoBeautify) {
+                hudOcrDueAt = 0;
+                return;
+            }
+            if (penDown) {
+                hudOcrDueAt = 0;
+                return;
+            }
             if (autoRunning) {
+                hudOcrDueAt = SystemClock.uptimeMillis() + 120L;
+                hudOcrStage = "等待引擎";
+                hudOcrInfo = "上一次识别未结束 · 120ms 后重试";
                 mainH.postDelayed(autoBeautifyRunnable, 120L);
                 return;
             }
@@ -3355,7 +3427,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     break;
                 }
             }
-            if (anchor == null || anchor.type != Ink.TYPE_PEN || anchor.n <= 0) return;
+            if (anchor == null || anchor.type != Ink.TYPE_PEN || anchor.n <= 0) {
+                hudOcrDueAt = 0;
+                hudOcrStage = "跳过";
+                hudOcrInfo = "锚点笔迹已不存在（已撤销 / 删除 / 擦除）";
+                return;
+            }
             float[] ab = new float[4], sb = new float[4];
             Ink.pointBBox(anchor, ab);
             float acy = (ab[1] + ab[3]) * 0.5f;
@@ -3392,18 +3469,34 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 if (sb[2] > x1) x1 = sb[2];
                 if (sb[3] > y1) y1 = sb[3];
             }
-            if (cand.isEmpty()) return;
+            if (cand.isEmpty()) {
+                hudOcrDueAt = 0;
+                hudOcrStage = "跳过";
+                hudOcrInfo = "行带内没有普通笔迹";
+                return;
+            }
             float pad = 16f;
             frame = renderOcrInkForLocked(cand, x0 - pad, y0 - pad, x1 + pad, y1 + pad);
-            if (frame == null) return;
+            if (frame == null) {
+                hudOcrDueAt = 0;
+                hudOcrStage = "跳过";
+                hudOcrInfo = "渲染墨迹位图失败";
+                return;
+            }
             autoRunning = true;
+            cursive = cursiveOcr;
+            hudOcrDueAt = 0;
+            hudOcrStage = "识别中";
+            hudOcrInfo = "行带 " + Math.round(x1 - x0) + "×" + Math.round(y1 - y0)
+                    + " · 候选 " + cand.size() + " 笔 · 位图 " + frame.bmp.getWidth() + "×" + frame.bmp.getHeight()
+                    + (cursive ? " · 连笔档" : " · 标准档");
             Log.d(TAG, "autoBeautify start frame=" + frame.bmp.getWidth() + "x" + frame.bmp.getHeight());
         }
         try {
             ensureAutoOcrExec().submit(new Runnable() {
                 @Override
                 public void run() {
-                    final HandwritingOcr.Result r = HandwritingOcr.recognize(ctx, frame.bmp);
+                    final HandwritingOcr.Result r = HandwritingOcr.recognize(ctx, frame.bmp, cursive);
                     try {
                         frame.bmp.recycle();
                     } catch (Throwable ignored) {
@@ -3419,6 +3512,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         } catch (Throwable t) {
             synchronized (lock) {
                 autoRunning = false;
+                hudOcrStage = "出错";
+                hudOcrInfo = "提交识别任务失败：" + t.getClass().getSimpleName();
             }
             try {
                 frame.bmp.recycle();
@@ -3432,16 +3527,36 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         synchronized (lock) {
             autoRunning = false;
             if (!autoBeautify) return;
-            if (seq != autoSeq) return;
+            if (seq != autoSeq) {
+                if (hudOcrDueAt == 0 && "识别中".equals(hudOcrStage)) {
+                    hudOcrStage = "已取消";
+                    hudOcrInfo = "期间又有新笔迹 / 撤销，本次结果作废";
+                }
+                return;
+            }
+            hudOcrDueAt = 0;
             if (!res.ok) {
                 autoBeautify = false;
+                hudOcrStage = "出错";
+                hudOcrInfo = res.error;
+                hudOcrText = "";
+                hudOcrFix = "";
+                hudOcrTrace = "";
                 markUnsavedLocked();
                 scheduleSaveLocked();
                 toastLocked("停笔美化已自动关闭：" + res.error);
                 fireTool();
                 return;
             }
-            if (res.lines <= 0) return;
+            hudOcrCount++;
+            hudOcrText = hudClipText(res.text);
+            hudOcrFix = hudJoinFixes(res.fixes);
+            hudOcrTrace = hudJoinTrace(res.trace);
+            if (res.lines <= 0) {
+                hudOcrStage = "未识别";
+                hudOcrInfo = "用时 " + res.ms + "ms · 无文字（置信不足或只有涂画），保留手写";
+                return;
+            }
             // 带子比原来宽了，可能把上下相邻行的笔迹也渲进同一张图；只替换「墨迹框盖住锚点」的那一行，
             // 别顺手把别的行也换了。
             List<HandwritingOcr.Line> keep = null;
@@ -3468,10 +3583,58 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
             int n = (keep == null || keep.isEmpty()) ? applyOcrText(frame, res) : applyOcrList(frame, keep);
             Log.d(TAG, "autoBeautify done ms=" + res.ms + " lines=" + res.lines + " n=" + n);
+            int lowN = 0;
+            for (HandwritingOcr.Line ln : res.lineList) {
+                if (ln.low) lowN++;
+            }
+            String lowTag = lowN > 0 ? (" · 低置信 " + lowN + " 行") : "";
             if (n > 0) {
-                toastLocked("停笔美化 · " + n + " 行 → 楷体 · 可撤销");
+                hudOcrStage = lowN > 0 ? "低置信" : "完成";
+                hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行" + lowTag;
+                toastLocked("停笔美化 · " + n + " 行 → 楷体" + (lowN > 0 ? "（低置信，请核对）" : "") + " · 可撤销");
+            } else {
+                hudOcrStage = "完成";
+                hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未盖住锚点，未替换";
             }
         }
+    }
+
+    /** HUD 用：识别文字压成一行并截断。 */
+    private static String hudClipText(String s) {
+        if (s == null) return "";
+        s = s.replace('\n', ' ').replace('\r', ' ').trim();
+        if (s.length() > HUD_OCR_TEXT_MAX) s = s.substring(0, HUD_OCR_TEXT_MAX) + "…";
+        return s;
+    }
+
+    /** HUD 用：拼写纠正记录拼成一行（最多 3 条）。 */
+    private static String hudJoinFixes(List<String> fixes) {
+        if (fixes == null || fixes.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(3, fixes.size());
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(" · ");
+            sb.append(fixes.get(i));
+        }
+        if (fixes.size() > 3) sb.append(" · …+" + (fixes.size() - 3));
+        String s = sb.toString();
+        return s.length() > 72 ? s.substring(0, 72) + "…" : s;
+    }
+
+    /** HUD 用：逐段识别过程拼成多行文本（最多 4 行，每行截断）。 */
+    private static String hudJoinTrace(List<String> trace) {
+        if (trace == null || trace.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int n = Math.min(4, trace.size());
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append('\n');
+            String t = trace.get(i);
+            if (t == null) continue;
+            if (t.length() > 64) t = t.substring(0, 64) + "…";
+            sb.append(t);
+        }
+        if (trace.size() > 4) sb.append("\n…+" + (trace.size() - 4) + " 行");
+        return sb.toString();
     }
 
     /** 把指定的一批笔迹按给定世界矩形渲染成白底黑字墨迹位图（停笔逐行美化用）。需持有 lock。 */

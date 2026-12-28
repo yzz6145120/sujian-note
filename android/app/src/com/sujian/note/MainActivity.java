@@ -18,6 +18,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputFilter;
@@ -126,6 +127,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private LinearLayout hudPanel;
     private TextView hudPenVal, hudTouchVal, hudEvtTv, hudFpsTv, hudHzTv;
     private TextView hudKeyTv, hudKeySubTv, hudBtnTv, hudBtnSubTv;
+    private TextView hudOcrStageTv, hudOcrInfoTv, hudOcrTextTv, hudOcrFixTv, hudOcrTraceTv;
+    private String hudOcrCache = "";
     private SparkView sparkPen, sparkTouch;
     private Ui.Bar barPen, barTouch;
     private FrameLayout handle;
@@ -1573,6 +1576,63 @@ public class MainActivity extends Activity implements NoteView.Listener {
         hudHzTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         stats.addView(hudHzTv);
 
+        // 识别 OCR（停笔逐行美化的过程：等待 → 渲染 → 识别中 → 识别文字 / 拼写纠正 / 替换结果）
+        View ocrDiv = new View(this);
+        ocrDiv.setBackgroundColor(0x281F1E1B);
+        LinearLayout.LayoutParams ocrDlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dpi(this, 1f)));
+        ocrDlp.topMargin = Ui.dpi(this, 8f);
+        hudPanel.addView(ocrDiv, ocrDlp);
+
+        LinearLayout ro = new LinearLayout(this);
+        ro.setOrientation(LinearLayout.HORIZONTAL);
+        ro.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rolp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rolp.topMargin = Ui.dpi(this, 8f);
+        hudPanel.addView(ro, rolp);
+        TextView lo = text("识别 OCR", 9.5f, Ui.TEXT_SUB);
+        lo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        ro.addView(lo);
+        hudOcrStageTv = text("待机", 10f, Ui.TEXT_MAIN);
+        hudOcrStageTv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        hudOcrStageTv.setGravity(Gravity.END);
+        hudOcrStageTv.setMaxLines(1);
+        hudOcrStageTv.setEllipsize(TextUtils.TruncateAt.END);
+        hudOcrStageTv.setMaxWidth(Ui.dpi(this, 130f));
+        ro.addView(hudOcrStageTv);
+
+        hudOcrInfoTv = text("停笔逐行美化 · 关", 8.5f, 0xFF8A857A);
+        hudOcrInfoTv.setMaxLines(2);
+        hudOcrInfoTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams oilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        oilp.topMargin = Ui.dpi(this, 2f);
+        hudPanel.addView(hudOcrInfoTv, oilp);
+
+        hudOcrTextTv = text("", 9f, Ui.TEXT_MAIN);
+        hudOcrTextTv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        hudOcrTextTv.setMaxLines(2);
+        hudOcrTextTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams otlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        otlp.topMargin = Ui.dpi(this, 3f);
+        hudPanel.addView(hudOcrTextTv, otlp);
+        hudOcrTextTv.setVisibility(View.GONE);
+
+        hudOcrFixTv = text("", 8.5f, Ui.ACCENT);
+        hudOcrFixTv.setMaxLines(1);
+        hudOcrFixTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams oflp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        oflp.topMargin = Ui.dpi(this, 2f);
+        hudPanel.addView(hudOcrFixTv, oflp);
+        hudOcrFixTv.setVisibility(View.GONE);
+
+        hudOcrTraceTv = text("", 8f, 0xFF8A857A);
+        hudOcrTraceTv.setTypeface(android.graphics.Typeface.MONOSPACE);
+        hudOcrTraceTv.setMaxLines(5);
+        hudOcrTraceTv.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams otlp2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        otlp2.topMargin = Ui.dpi(this, 3f);
+        hudPanel.addView(hudOcrTraceTv, otlp2);
+        hudOcrTraceTv.setVisibility(View.GONE);
+
         FrameLayout.LayoutParams hudlp = new FrameLayout.LayoutParams(Ui.dpi(this, 210f), ViewGroup.LayoutParams.WRAP_CONTENT);
         hudlp.gravity = Gravity.TOP | Gravity.END;
         hudlp.topMargin = Ui.dpi(this, 58f);
@@ -1690,6 +1750,54 @@ public class MainActivity extends Activity implements NoteView.Listener {
             hudKeySubTv.setText("共 " + nv.hudKeyCount + " 次 · keyCode↓/↑");
             hudBtnTv.setText(nv.hudBtnSig);
             hudBtnSubTv.setText("共 " + nv.hudBtnCount + " 次 · bs/tt");
+        }
+        updateHudOcr();
+    }
+
+    /** 压感监视面板「识别 OCR」区块：等待停笔倒计时 / 识别中 / 最近一次的文字、拼写纠正与耗时。 */
+    private void updateHudOcr() {
+        if (hudOcrStageTv == null || nv == null) return;
+        long due = nv.hudOcrDueAt;
+        String stage;
+        boolean waiting = due > 0;
+        if (waiting) {
+            long left = due - SystemClock.uptimeMillis();
+            if (left < 0) left = 0;
+            stage = "等待 " + String.format(Locale.US, "%.2fs", left / 1000f);
+        } else {
+            stage = nv.hudOcrStage;
+        }
+        String info = nv.hudOcrInfo;
+        String text = nv.hudOcrText;
+        String fix = nv.hudOcrFix;
+        String trace = nv.hudOcrTrace;
+        int cnt = nv.hudOcrCount;
+        // 每 50ms 刷一次，内容没变就不动 TextView，省得反复 requestLayout
+        String cacheKey = stage + "|" + info + "|" + text + "|" + fix + "|" + trace + "|" + (cnt > 0 ? 1 : 0);
+        if (cacheKey.equals(hudOcrCache)) return;
+        hudOcrCache = cacheKey;
+        hudOcrStageTv.setText(stage);
+        boolean hot = waiting || "识别中".equals(stage) || "等待引擎".equals(stage);
+        boolean fail = "出错".equals(stage) || "未识别".equals(stage) || "跳过".equals(stage);
+        hudOcrStageTv.setTextColor(hot ? Ui.ACCENT : (fail ? 0xFF9A958A : Ui.TEXT_MAIN));
+        hudOcrInfoTv.setText(info);
+        if (text == null || text.isEmpty()) {
+            hudOcrTextTv.setVisibility(View.GONE);
+        } else {
+            hudOcrTextTv.setVisibility(View.VISIBLE);
+            hudOcrTextTv.setText("→ " + text);
+        }
+        if (fix == null || fix.isEmpty()) {
+            hudOcrFixTv.setVisibility(View.GONE);
+        } else {
+            hudOcrFixTv.setVisibility(View.VISIBLE);
+            hudOcrFixTv.setText("拼写 " + fix);
+        }
+        if (trace == null || trace.isEmpty()) {
+            hudOcrTraceTv.setVisibility(View.GONE);
+        } else {
+            hudOcrTraceTv.setVisibility(View.VISIBLE);
+            hudOcrTraceTv.setText(trace);
         }
     }
 
@@ -2394,7 +2502,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 悬空双击侧键 → 画笔在红色 / 黑色之间切换（橡皮 / 选择下先切回画笔）；荧光笔切换上一个荧光色\n"
                 + "· OPPO Pencil 3 按键走 KEY_F21（Android 16+ keyCode 334），已兼容 STYLUS_BUTTON_* 与 F21~F24\n"
                 + "· 压感监视面板实时显示收到的信号：「按键 KEY」= 任意 KeyEvent 的 keyCode↓/↑，\n"
-                + "  「侧键 BTN」= MotionEvent 的 buttonState(bs) / 工具类型(tt) 与悬空按键事件\n\n"
+                + "  「侧键 BTN」= MotionEvent 的 buttonState(bs) / 工具类型(tt) 与悬空按键事件\n"
+                + "· 压感监视面板「识别 OCR」区块显示停笔逐行美化的识别过程：等待停笔倒计时（等待 0.42s）→ 识别中（行带大小 / 候选笔数 / 位图尺寸 / 标准档或连笔档）→ 完成（用时 / 识别行数 / 替换行数 / 低置信行数）；下面依次是最近一次识别出的文字（→ 开头）、拼写纠正记录（拼写 he1lo → hello）与逐段过程（#1 0.82 hello · 词典 helo→hello 0.71；× 表示没通过阈值，· 后面是补白 / 词典重排 / 词回退等说明）\n\n"
                 + "【顶部工具坞与二级菜单】\n"
                 + "· 顶部中央 4 个工具键：画笔 / 荧光笔 / 橡皮 / 选择\n"
                 + "· 单击未选中的工具键 → 直接切换到该工具（不弹菜单）\n"
@@ -2440,9 +2549,12 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 手写稿想变成文字稿：先开菜单里的「停笔逐行美化」把手写逐行替换为楷体，再按需双击改错字，最后导出 .txt\n\n"
                 + "【停笔逐行美化（自动 · 本地识别）】\n"
                 + "· 菜单 →「停笔逐行美化」开启后：每写完一行（最后一笔抬起算起）停约 1 秒，自动识别这一行并原位替换为手写楷体（霞鹜文楷）\n"
+                + "· 菜单 →「连笔 / 草书识别」：写连笔字反复认不出时打开，切换到宽容档（行合并间隔 0.60 行高、不按谷底切高行、第一遍就带白边、补白 0.30 字高、阈值 0.50、认不出时按词间空白切词逐词识别）；默认关闭，工整手写 / 中文在标准档更准；两档都会做补白重试、词级回退与英文词典约束重排\n"
+                + "· 低置信：置信度在 0.55–0.75 之间照常替换为楷体，但提示「低置信，请核对」，可随时撤销或双击改字；低于 0.55（连笔档 0.50）保留手写原样不替换\n"
                 + "· 引擎是设备本地的 PP-OCRv4 模型，离线识别、不联网、不登录、模型随安装包自带；只认普通笔迹（不看纸纹、不算荧光笔）\n"
                 + "· 取「最新一笔」为锚点，按一整行手写的高度（并参考旁边已识别楷体字的高度）上下取带，同一个字的各笔一起识别；在已识别的字后面接着写也会自动触发\n"
                 + "· 在已识别文字后面接着写：新字直接接在原有文字后面（或有空隙时单独成段），但沿用那一行的字号与基线，不会大小不一、不会上下浮动\n"
+                + "· 英文单词拼写检查：识别出的英文会按内置词表（常用词 + 物理/化学/生物/数学学科词 + 英式拼写）纠正形近误认，如 he1lo → hello、l0ve → love、rnorning → morning、recieve → receive；本来就在词表里的词不动，中文 / 数字 / 公式符号不动，表里查不到的专有名词和生僻词保留原样\n"
                 + "· 只替换墨迹框盖住最新一笔的那一行，不会动别的行；认不出 / 在画图时静默保留手写，不弹错误\n"
                 + "· 每次替换单独一步撤销（撤销即恢复该行手写）；识别中又落笔会自动作废这次自动识别\n"
                 + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
@@ -3189,6 +3301,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
                         rebuildMenu();
                     }
                 }));
+        final boolean cursiveOn = nv.isCursiveOcr();
+        menuBox.addView(itemRow(R.drawable.ic_ocr, "连笔 / 草书识别 " + (cursiveOn ? "· 开" : "· 关"),
+                cursiveOn ? "宽容档：放松切行、不切高行、补白更宽、阈值更松、认不出时按词重试"
+                        : "写连笔 / 草书总认不出时开启（工整手写与中文保持关闭更准）",
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        if (nv == null) return;
+                        nv.setCursiveOcr(!nv.isCursiveOcr());
+                        rebuildMenu();
+                    }
+                }));
         menuBox.addView(itemRow(R.drawable.ic_help, "手势与操作说明", null, new Runnable() {
             @Override
             public void run() {
@@ -3232,7 +3356,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.6.3 · 本地保存 · 不联网 · 停笔美化 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.6.6 · 本地保存 · 不联网 · 停笔美化 / 连笔识别 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);

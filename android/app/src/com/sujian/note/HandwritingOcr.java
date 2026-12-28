@@ -16,14 +16,24 @@ import java.nio.FloatBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 
 /**
- * HandwritingOcr —— 手写识别（Beta，设备本地推理）。
+ * HandwritingOcr —— 手写识别（设备本地推理）。
  *
  * 引擎：ONNX Runtime（Android）跑 PP-OCRv4 中文单行识别模型，模型与词典随 APK 放在 assets/ocr 下。
  * 全程在本机完成，不联网、不写盘、不需要任何账号：整页墨迹位图 → 行切分 → 逐行缩到 48px 高 → 推理 → CTC 解码。
  * 必须在工作线程调用（整页多行时可能耗时数百毫秒到数秒）。
+ *
+ * 两档参数（{@link Params}）：
+ * - 标准档（NORMAL）：工整手写 / 中文，紧贴裁剪、谷底接近全空才切高行；
+ * - 连笔档（CURSIVE，用户可在菜单开启）：放宽行合并间隔、不按谷底切高行、第一遍就带白边、
+ *   补白更宽、阈值更松、整行认不出时按词间空白切词逐词识别。
+ * 两档都会做：紧贴裁剪失败后补白边重试；整行认不出时按词切分逐词回退；
+ * 低置信英文行走词典约束解码（beam search，只允许拼出内置词表里的词，前缀剪枝）。
  */
 public final class HandwritingOcr {
     private static final String MODEL_ASSET = "ocr/ch_PP-OCRv4_rec.onnx";
@@ -38,8 +48,15 @@ public final class HandwritingOcr {
     private static final int MAX_TENSOR_W = 2048;
     /** 亮度低于此值视为墨迹。 */
     private static final int INK_THRESHOLD = 150;
-    /** 整行平均置信度低于此值视为噪声（画图、涂改等）丢弃。 */
-    private static final float MIN_LINE_CONF = 0.75f;
+    /** 采用阈值：低于此值视为没认出（保留手写原样）。 */
+    private static final float MIN_LINE_CONF = 0.55f;
+    /** 正常置信度阈值：介于 MIN_LINE_CONF 与 OK_LINE_CONF 之间照常替换，但 HUD 标注「低置信」。 */
+    private static final float OK_LINE_CONF = 0.75f;
+
+    /** 词典约束解码 beam 宽度与每步候选类别数。 */
+    private static final int BEAM_W = 28;
+    private static final int BEAM_TOPK = 6;
+    private static final int BEAM_MAX_WORD = 18;
 
     private static final Object INIT_LOCK = new Object();
     private static OrtEnvironment env;
@@ -50,17 +67,65 @@ public final class HandwritingOcr {
     private HandwritingOcr() {
     }
 
+    /** 识别参数档：标准档 / 连笔（草书）档。 */
+    public static final class Params {
+        /** 行合并间隔（× 行高）：相邻墨迹带空隙小于它则并成同一行。 */
+        public final float mergeGapRatio;
+        /** 是否允许把过高的段按谷底切开（两行粘在一起时用）。 */
+        public final boolean cutTall;
+        /** 切高行时谷底墨迹 / 平均墨迹 的上限：只有谷底接近全空才切，避免把连笔行切碎。 */
+        public final float tallGate;
+        /** 第一遍裁剪时四周加的白边（× 字高）；0 = 紧贴裁剪。 */
+        public final float firstPadRatio;
+        /** 认不出时补白边的宽度（× 字高）。 */
+        public final float padRatio;
+        /** 采用阈值（行置信度下限）。 */
+        public final float minConf;
+        /** 整行认不出时是否按词间空白切词逐词识别。 */
+        public final boolean wordFallback;
+        /** 是否启用词典约束解码（beam search）。 */
+        public final boolean dictBeam;
+        /** 是否连笔档（给 HUD / 日志用）。 */
+        public final boolean cursive;
+
+        Params(float mergeGapRatio, boolean cutTall, float tallGate, float firstPadRatio,
+               float padRatio, float minConf, boolean wordFallback, boolean dictBeam, boolean cursive) {
+            this.mergeGapRatio = mergeGapRatio;
+            this.cutTall = cutTall;
+            this.tallGate = tallGate;
+            this.firstPadRatio = firstPadRatio;
+            this.padRatio = padRatio;
+            this.minConf = minConf;
+            this.wordFallback = wordFallback;
+            this.dictBeam = dictBeam;
+            this.cursive = cursive;
+        }
+
+        /** 标准档：工整手写 / 中文。 */
+        public static final Params NORMAL = new Params(
+                0.45f, true, 0.10f, 0f, 0.22f, MIN_LINE_CONF, true, true, false);
+        /** 连笔档：行合并更宽、不切高、首遍带白边、阈值更松。 */
+        public static final Params CURSIVE = new Params(
+                0.60f, false, 0.10f, 0.10f, 0.30f, 0.50f, true, true, true);
+    }
+
     /** 识别出的一行：文字 + 在墨迹位图中的紧贴墨迹包围盒（px）。 */
     public static final class Line {
         public final String text;
         public final int x0, y0, x1, y1;
+        /** 该行识别置信度（0–1）。 */
+        public final float conf;
+        /** 置信度低于正常阈值（照常替换，但属于低置信结果）。 */
+        public final boolean low;
 
-        Line(String text, int x0, int y0, int x1, int y1) {
+        Line(String text, int x0, int y0, int x1, int y1, float conf, boolean low) {
             this.text = text;
             this.x0 = x0;
             this.y0 = y0;
             this.x1 = x1;
             this.y1 = y1;
+            this.conf = conf;
+            this.low = low;
         }
     }
 
@@ -75,37 +140,49 @@ public final class HandwritingOcr {
         public final List<Line> lineList;
         /** 整次识别耗时（毫秒，含模型加载）。 */
         public final long ms;
+        /** 拼写纠正记录（形如 "he1lo → hello"），按出现顺序；没有纠正时为空列表。 */
+        public final List<String> fixes;
+        /** 逐段识别过程（形如 "#1 0.82 hello · 词典 helo→hello 0.71"），供压感监视 HUD 展示。 */
+        public final List<String> trace;
 
-        private Result(boolean ok, String text, String error, List<Line> lineList, long ms) {
+        private Result(boolean ok, String text, String error, List<Line> lineList, long ms,
+                       List<String> fixes, List<String> trace) {
             this.ok = ok;
             this.text = text;
             this.error = error;
             this.lineList = lineList == null ? Collections.<Line>emptyList() : lineList;
             this.lines = this.lineList.size();
             this.ms = ms;
+            this.fixes = fixes == null ? Collections.<String>emptyList() : fixes;
+            this.trace = trace == null ? Collections.<String>emptyList() : trace;
         }
 
-        static Result ok(String text, List<Line> lineList, long ms) {
-            return new Result(true, text == null ? "" : text, null, lineList, ms);
+        static Result ok(String text, List<Line> lineList, long ms, List<String> fixes, List<String> trace) {
+            return new Result(true, text == null ? "" : text, null, lineList, ms, fixes, trace);
         }
 
         static Result fail(String error, long ms) {
-            return new Result(false, null, error == null || error.isEmpty() ? "未知错误" : error, null, ms);
+            return new Result(false, null, error == null || error.isEmpty() ? "未知错误" : error, null, ms, null, null);
         }
     }
 
     // ---------- 入口 ----------
 
+    /** 标准档识别（等同 {@code recognize(ctx, ink, false)}）。 */
+    public static Result recognize(Context ctx, Bitmap ink) {
+        return recognize(ctx, ink, false);
+    }
+
     /**
      * 识别一张「白底黑字」的墨迹位图（由 NoteView.renderOcrInk() 生成）。
-     * 必须在工作线程调用；从不抛异常，所有失败都包成 Result.fail。
+     * cursive = true 用连笔（草书）宽容档参数。必须在工作线程调用；从不抛异常，所有失败都包成 Result.fail。
      */
-    public static Result recognize(Context ctx, Bitmap ink) {
+    public static Result recognize(Context ctx, Bitmap ink, boolean cursive) {
         if (ctx == null || ink == null || ink.isRecycled()) return Result.fail("画布为空，无法识别", 0);
         long t0 = System.currentTimeMillis();
         try {
             ensureEngine(ctx);
-            return runOcr(ink, t0);
+            return runOcr(ink, t0, cursive ? Params.CURSIVE : Params.NORMAL);
         } catch (OutOfMemoryError e) {
             return Result.fail("内存不足：手稿内容太多，换小一点的页面再试", System.currentTimeMillis() - t0);
         } catch (Throwable t) {
@@ -170,6 +247,12 @@ public final class HandwritingOcr {
             env = e;
             dict = d;
             session = s;
+            // 英文拼写检查词表（约 1 万常用词 + 学科补充词，80KB）：与模型一起加载好；
+            // 词典约束解码的前缀集合也在 SpellFix.load 里一并建好
+            try {
+                SpellFix.ensure(ctx);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -210,7 +293,7 @@ public final class HandwritingOcr {
 
     // ---------- 识别主流程 ----------
 
-    private static Result runOcr(Bitmap ink, long t0) throws Exception {
+    private static Result runOcr(Bitmap ink, long t0, Params p) throws Exception {
         final int W = ink.getWidth();
         final int H = ink.getHeight();
         if (W < 4 || H < 4) return Result.fail("画布太小，无法识别", System.currentTimeMillis() - t0);
@@ -235,16 +318,18 @@ public final class HandwritingOcr {
         }
         pix = null;
 
-        // 2) 行投影 → 文本行
-        List<int[]> lines = splitLines(mask, rowInk, W, H);
-        if (lines.isEmpty()) return Result.ok("", null, System.currentTimeMillis() - t0);
+        // 2) 行投影 → 文本行（连笔档参数更宽容）
+        List<int[]> lines = splitLines(mask, rowInk, W, H, p);
+        if (lines.isEmpty()) return Result.ok("", null, System.currentTimeMillis() - t0, null, null);
 
-        // 3) 逐行裁剪 → 缩放 → 推理 → CTC 解码
+        // 3) 逐行裁剪 → 缩放 → 推理 → CTC 解码（含补白重试、词典重排、词级回退）
         final int m = lines.size();
         Rec[] recs = new Rec[m];
+        List<String> trace = new ArrayList<>();
         for (int i = 0; i < m; i++) {
             int[] b = lines.get(i);
-            recs[i] = recBoxes(ink, b[0], b[1], b[2], b[3], mask, W, H);
+            recs[i] = recBoxes(ink, b[0], b[1], b[2], b[3], mask, W, H, p);
+            trace.add(traceOf(i + 1, recs[i]));
         }
 
         // 4) 「二」「三」「王」「言」这类由多条平行横画组成的字，行投影会把每条横切成独立的矮行，
@@ -252,12 +337,14 @@ public final class HandwritingOcr {
         //    一个字（优先拼最长的一段）再识别一遍；拼出来还不认就放弃，保留手写原样。
         StringBuilder out = new StringBuilder();
         List<Line> recognized = new ArrayList<>();
+        List<String> fixes = new ArrayList<>();
         boolean[] used = new boolean[m];
         for (int i = 0; i < m; i++) {
             if (used[i]) continue;
             if (!recs[i].text.isEmpty()) {
                 used[i] = true;
-                addLine(out, recognized, recs[i].text, tightBox(lines.get(i), mask, W, H));
+                int[] tb = tightBox(lines.get(i), mask, W, H);
+                addLine(out, recognized, recs[i].text, tb, recs[i].conf, recs[i].low, fixes);
                 continue;
             }
             int k = i;
@@ -268,22 +355,49 @@ public final class HandwritingOcr {
             boolean done = false;
             for (int j = k; j >= i + 1 && !done; j--) {
                 int[] tb = tightBox(unionBox(lines, i, j), mask, W, H);
-                Rec r = recBoxes(ink, tb[0], tb[1], tb[2], tb[3], mask, W, H);
+                Rec r = recBoxes(ink, tb[0], tb[1], tb[2], tb[3], mask, W, H, p);
                 if (!r.text.isEmpty()) {
                     for (int t = i; t <= j; t++) used[t] = true;
-                    addLine(out, recognized, r.text, tb);
+                    addLine(out, recognized, r.text, tb, r.conf, r.low, fixes);
+                    trace.add("#" + (i + 1) + "-" + (j + 1) + " 拼回 " + fmt2(r.conf) + " " + r.text);
                     done = true;
                 }
             }
             if (!done) used[i] = true;
         }
-        return Result.ok(out.toString(), recognized, System.currentTimeMillis() - t0);
+        return Result.ok(out.toString(), recognized, System.currentTimeMillis() - t0, fixes, trace);
     }
 
-    private static void addLine(StringBuilder out, List<Line> recognized, String text, int[] box) {
+    private static void addLine(StringBuilder out, List<Line> recognized, String text, int[] box,
+                                float conf, boolean low, List<String> fixes) {
+        // 拼写检查：英文单词里的形近误认（l/1、O/0 等）与常见错拼在这里纠正后再输出；中文原样不动
+        text = SpellFix.correctWithLog(text, fixes);
         if (out.length() > 0) out.append('\n');
         out.append(text);
-        recognized.add(new Line(text, box[0], box[1], box[2], box[3]));
+        recognized.add(new Line(text, box[0], box[1], box[2], box[3], conf, low));
+    }
+
+    /** 一行识别过程的可读描述（给 HUD 用）：编号、置信度、是否低置信、文字（或未通过阈值的原始候选）、过程说明。 */
+    private static String traceOf(int idx, Rec r) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('#').append(idx).append(' ');
+        sb.append(fmt2(r.conf));
+        if (r.low && r.has()) sb.append("低");
+        sb.append(' ');
+        if (r.has()) sb.append(r.text);
+        else if (!r.raw.isEmpty()) sb.append("× ").append(r.raw);
+        else sb.append("未识别");
+        if (r.note != null && !r.note.isEmpty()) sb.append(" · ").append(r.note);
+        return sb.toString();
+    }
+
+    private static String fmt2(float v) {
+        return String.format(Locale.US, "%.2f", v);
+    }
+
+    private static String clip(String s) {
+        if (s == null) return "";
+        return s.length() > 24 ? s.substring(0, 24) + "…" : s;
     }
 
     /** 两行框在水平方向的重叠比例（重叠宽 / 较窄一行的宽）。 */
@@ -308,9 +422,10 @@ public final class HandwritingOcr {
         return new int[]{x0, y0, x1, y1};
     }
 
-    /** 收窄到该框内的真实墨迹范围（行框本身含 0.28 行高的留白；框里没墨迹则原样返回）。 */
+    /** 收窄到该框内的真实墨迹范围（行框本身含留白；框里没墨迹则原样返回）。 */
     private static int[] tightBox(int[] b, byte[] mask, int W, int H) {
-        int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
+        int x0 = Math.max(0, b[0]), y0 = Math.max(0, b[1]);
+        int x1 = Math.min(W - 1, b[2]), y1 = Math.min(H - 1, b[3]);
         int tx0 = x1, ty0 = y1, tx1 = x0, ty1 = y0;
         for (int yy = y0; yy <= y1; yy++) {
             int base = yy * W;
@@ -323,41 +438,82 @@ public final class HandwritingOcr {
                 }
             }
         }
-        if (tx1 < tx0 || ty1 < ty0) return new int[]{x0, y0, x1, y1};
+        if (tx1 < tx0 || ty1 < ty0) return new int[]{b[0], b[1], b[2], b[3]};
         return new int[]{tx0, ty0, tx1, ty1};
     }
 
-    /** 单次识别结果的文字与平均置信度（文字为空表示没认出或置信度不足）。 */
+    /**
+     * 单次识别的结果。
+     * text 非空 = 通过采用阈值的结果；text 为空时 raw/conf 是模型原始最佳候选（给 HUD 显示为什么被拦）。
+     */
     private static final class Rec {
-        final String text;
-        final float conf;
+        String text = "";
+        float conf;
+        String raw = "";
+        String note;
+        boolean low;
 
-        Rec(String text, float conf) {
-            this.text = text == null ? "" : text;
-            this.conf = conf;
+        boolean has() {
+            return !text.isEmpty();
         }
     }
 
-    /** 识别一个行框：过宽时先切段，逐段 recBox 后拼接。 */
-    private static Rec recBoxes(Bitmap ink, int x0, int y0, int x1, int y1, byte[] mask, int W, int H) throws Exception {
+    /** 识别一个行框：过宽时先切段，逐段 recBox 后拼接；整段认不出时按词间空白切词逐词回退。 */
+    private static Rec recBoxes(Bitmap ink, int x0, int y0, int x1, int y1,
+                                byte[] mask, int W, int H, Params p) throws Exception {
         List<int[]> chunks = splitWide(x0, y0, x1, y1, mask, W, H);
         StringBuilder sb = new StringBuilder();
         float confSum = 0f;
         int confN = 0;
+        boolean anyLow = false;
+        boolean anyOk = false;
+        float bestFailConf = 0f;
+        String bestFailRaw = "";
+        StringBuilder notes = new StringBuilder();
         for (int j = 0; j < chunks.size(); j++) {
             int[] c = chunks.get(j);
-            Rec r = recBox(ink, c[0], c[1], c[2], c[3]);
-            confSum += r.conf;
-            confN++;
-            if (!r.text.isEmpty()) sb.append(r.text);
+            Rec r = recBox(ink, c[0], c[1], c[2], c[3], p);
+            if (!r.has() && p.wordFallback) {
+                Rec w = wordFallback(ink, c[0], c[1], c[2], c[3], mask, W, H, p);
+                if (w.has()) {
+                    String pre = "整行×" + (r.raw.isEmpty() ? "无" : clip(r.raw) + "@" + fmt2(r.conf)) + " → ";
+                    if (r.note != null && !r.note.isEmpty()) pre = r.note + " · " + pre;
+                    w.note = pre + w.note;
+                    r = w;
+                }
+            }
+            if (r.has()) {
+                anyOk = true;
+                int len = Math.max(1, r.text.length());
+                confSum += r.conf * len;
+                confN += len;
+                sb.append(r.text);
+                if (r.low) anyLow = true;
+            } else if (r.conf >= bestFailConf && !r.raw.isEmpty()) {
+                bestFailConf = r.conf;
+                bestFailRaw = r.raw;
+            }
+            if (r.note != null && !r.note.isEmpty()) {
+                if (notes.length() > 0) notes.append(" · ");
+                notes.append(r.note);
+            }
         }
-        String t = sb.toString().trim();
-        float conf = confN > 0 ? confSum / confN : 0f;
-        return new Rec(t, conf);
+        Rec out = new Rec();
+        out.note = notes.length() > 0 ? notes.toString() : null;
+        if (anyOk) {
+            out.text = sb.toString().trim();
+            out.raw = out.text;
+            out.conf = confN > 0 ? confSum / confN : 0f;
+            out.low = anyLow || out.conf < OK_LINE_CONF;
+            return out;
+        }
+        out.raw = bestFailRaw;
+        out.conf = bestFailConf;
+        return out;
     }
 
-    /** 行投影切行：连续有墨迹的行合成一段，按字典顺序合并被「点、短横」切开的小段，偏高的段再按谷底切开。 */
-    private static List<int[]> splitLines(byte[] mask, int[] rowInk, int W, int H) {
+    /** 行投影切行：连续有墨迹的行合成一段，按 mergeGap 合并小空隙（点、短横、连笔断点），偏高的段按参数决定是否切。 */
+    private static List<int[]> splitLines(byte[] mask, int[] rowInk, int W, int H, Params p) {
         List<int[]> bands = new ArrayList<>();
         int y = 0;
         while (y < H) {
@@ -385,7 +541,7 @@ public final class HandwritingOcr {
             }
             lineH = Math.max(1, mx);
         }
-        int mergeGap = Math.max(5, Math.round(lineH * 0.30f));
+        int mergeGap = Math.max(5, Math.round(lineH * p.mergeGapRatio));
 
         List<int[]> merged = new ArrayList<>();
         int[] cur = null;
@@ -402,16 +558,18 @@ public final class HandwritingOcr {
         }
         if (cur != null) merged.add(cur);
 
-        // 偏高的段（两三行行距很窄粘在一起）按谷底切开
+        // 偏高的段（两三行行距很窄粘在一起）按谷底切开：连笔档不切；标准档只在谷底接近全空时切
         List<int[]> rows = new ArrayList<>();
         for (int i = 0; i < merged.size(); i++) {
             int[] b = merged.get(i);
-            splitTall(rows, b[0], b[1], rowInk, lineH);
+            if (p.cutTall) splitTall(rows, b[0], b[1], rowInk, lineH, p.tallGate);
+            else rows.add(new int[]{b[0], b[1]});
         }
 
         // 每行求左右边界，跳过太矮的噪声段
         List<int[]> result = new ArrayList<>();
         int minLineH = Math.max(6, Math.round(lineH * 0.3f));
+        float padRatio = Math.max(0.28f, p.padRatio);
         for (int i = 0; i < rows.size(); i++) {
             int top = rows.get(i)[0], bot = rows.get(i)[1];
             if (bot - top + 1 < minLineH) continue;
@@ -426,7 +584,7 @@ public final class HandwritingOcr {
                 }
             }
             if (bx1 < bx0) continue;
-            int pad = Math.max(6, Math.round((bot - top + 1) * 0.28f));
+            int pad = Math.max(6, Math.round((bot - top + 1) * padRatio));
             int x0 = Math.max(0, bx0 - pad);
             int y0 = Math.max(0, top - pad);
             int x1 = Math.min(W - 1, bx1 + pad);
@@ -436,8 +594,12 @@ public final class HandwritingOcr {
         return result;
     }
 
-    /** 把高度明显超过一行（> 1.45 行高）的段在「墨迹最少的行」处切开；没有明显谷底（如大标题）则保留整段。 */
-    private static void splitTall(List<int[]> out, int top, int bot, int[] rowInk, int lineH) {
+    /**
+     * 把高度明显超过一行（> 1.45 行高）的段在「墨迹最少的行」处切开；
+     * 只有谷底墨迹接近全空（best <= 平均墨迹 × gate）才算两行粘在一起，
+     * 否则（连笔行本身很高、上下伸展大）保留整段，避免把一行连笔切碎。
+     */
+    private static void splitTall(List<int[]> out, int top, int bot, int[] rowInk, int lineH, float gate) {
         int h = bot - top + 1;
         if (h <= lineH * 1.45f) {
             out.add(new int[]{top, bot});
@@ -460,12 +622,12 @@ public final class HandwritingOcr {
         long sum = 0;
         for (int y = top; y <= bot; y++) sum += rowInk[y];
         double avg = sum / (double) h;
-        if (best > avg * 0.28) {
+        if (best > avg * gate) {
             out.add(new int[]{top, bot});
             return;
         }
-        splitTall(out, top, cut - 1, rowInk, lineH);
-        splitTall(out, cut, bot, rowInk, lineH);
+        splitTall(out, top, cut - 1, rowInk, lineH, gate);
+        splitTall(out, cut, bot, rowInk, lineH, gate);
     }
 
     /** 把过宽的行在「墨迹最少的列」处切开，切成宽度 ≤ MAX_LINE_W 的几段。 */
@@ -508,21 +670,147 @@ public final class HandwritingOcr {
     }
 
     /**
-     * 识别单个行框：紧贴墨迹裁剪 → 缩到 48 高 → 推理 → CTC 解码。
-     * 紧贴裁剪认不出时（置信度不足 / 空串），四周补一圈白边（约 0.22 倍字高）再识别一次：
-     * 「三」这类几条横组成的字紧贴裁剪时四周一点留白都没有，模型几乎必然认不出；补白后置信度 0.9+。
+     * 识别单个行框：按参数先试第一遍（标准档紧贴裁剪 / 连笔档先带一圈白边），
+     * 认不出或只是低置信时，再依次补一圈更宽的白边重试（取置信度最高的结果）。
+     * 补白边的原因：「三」这类几条横组成的字、以及连笔的环 / 上伸顶到边的字，紧贴裁剪时四周一点留白都没有，模型很容易认不出。
      */
-    private static Rec recBox(Bitmap ink, int x0, int y0, int x1, int y1) throws Exception {
-        Rec r = recCrop(ink, x0, y0, x1, y1, 0);
-        if (!r.text.isEmpty()) return r;
-        int pad = Math.max(4, Math.round((y1 - y0 + 1) * 0.22f));
-        Rec r2 = recCrop(ink, x0, y0, x1, y1, pad);
-        if (!r2.text.isEmpty()) return r2;
-        return r2.conf > r.conf ? r2 : r;
+    private static Rec recBox(Bitmap ink, int x0, int y0, int x1, int y1, Params p) throws Exception {
+        int h = y1 - y0 + 1;
+        int first = p.firstPadRatio > 0f ? Math.max(2, Math.round(h * p.firstPadRatio)) : 0;
+        int base = Math.max(4, Math.round(h * p.padRatio));
+        int big = Math.max(base + 2, Math.round(h * p.padRatio * 1.6f));
+
+        Rec firstRec = recCrop(ink, x0, y0, x1, y1, first, p);
+        if (firstRec.has() && !firstRec.low) return firstRec;
+
+        Rec best = firstRec;
+        int bestPad = first;
+        int[] extra = {base, big};
+        for (int i = 0; i < extra.length; i++) {
+            int pad = extra[i];
+            if (pad <= first) continue;
+            if (i == 1 && pad <= extra[0]) continue;
+            Rec r = recCrop(ink, x0, y0, x1, y1, pad, p);
+            boolean better;
+            if (r.has() != best.has()) better = r.has();
+            else better = r.conf > best.conf;
+            if (better) {
+                best = r;
+                bestPad = pad;
+                if (r.has() && !r.low) break;
+            }
+        }
+        if (bestPad > first && best.has()) {
+            String tag = "补白" + bestPad + "px";
+            best.note = (best.note == null || best.note.isEmpty()) ? tag : best.note + " · " + tag;
+        }
+        return best;
     }
 
-    /** 裁剪行框（pad > 0 时四周加白边）→ 缩到 48 高 → 归一化 → 推理 → CTC 解码。 */
-    private static Rec recCrop(Bitmap ink, int x0, int y0, int x1, int y1, int pad) throws Exception {
+    /** 整行认不出时的回退：按列投影里的词间空白切成若干段，逐段识别后拼起来（至少两段才做）。 */
+    private static Rec wordFallback(Bitmap ink, int x0, int y0, int x1, int y1,
+                                    byte[] mask, int W, int H, Params p) throws Exception {
+        Rec out = new Rec();
+        int ax = Math.max(0, x0), bx = Math.min(W - 1, x1);
+        int ay = Math.max(0, y0), by = Math.min(H - 1, y1);
+        if (bx - ax + 1 < 24 || by - ay + 1 < 8) return out;
+        // 纵向紧贴墨迹范围
+        int ty0 = H, ty1 = -1;
+        for (int yy = ay; yy <= by; yy++) {
+            int base = yy * W;
+            for (int xx = ax; xx <= bx; xx++) {
+                if (mask[base + xx] != 0) {
+                    if (yy < ty0) ty0 = yy;
+                    if (yy > ty1) ty1 = yy;
+                    break;
+                }
+            }
+        }
+        if (ty1 < ty0) return out;
+        int lh = ty1 - ty0 + 1;
+        // 词间空白阈值：连笔单词内部是连着的，词与词之间才有明显空白
+        int gapMin = Math.max(4, Math.round(lh * 0.30f));
+        List<int[]> segs = new ArrayList<>();
+        int segStart = -1, blankRun = 0;
+        for (int xx = ax; xx <= bx; xx++) {
+            boolean hasInk = false;
+            for (int yy = ty0; yy <= ty1; yy++) {
+                if (mask[yy * W + xx] != 0) {
+                    hasInk = true;
+                    break;
+                }
+            }
+            if (hasInk) {
+                if (segStart < 0) segStart = xx;
+                blankRun = 0;
+            } else if (segStart >= 0) {
+                blankRun++;
+                if (blankRun >= gapMin) {
+                    segs.add(new int[]{segStart, xx - blankRun});
+                    segStart = -1;
+                    blankRun = 0;
+                }
+            }
+        }
+        if (segStart >= 0) segs.add(new int[]{segStart, bx});
+        if (segs.size() < 2 || segs.size() > 32) return out;
+
+        StringBuilder sb = new StringBuilder();
+        float confSum = 0f;
+        int confN = 0;
+        int okN = 0;
+        boolean anyLow = false;
+        boolean cjk = false;
+        for (int i = 0; i < segs.size(); i++) {
+            int[] s = segs.get(i);
+            int sx0 = Math.max(ax, s[0]);
+            int sx1 = Math.min(bx, s[1]);
+            if (sx1 - sx0 + 1 < 2) continue;
+            // 该段自己的纵向紧贴范围（各行字母高矮不一，用整行范围会带入太多空白）
+            int sy0 = ty1 + 1, sy1 = ty0 - 1;
+            for (int yy = ty0; yy <= ty1; yy++) {
+                int base = yy * W;
+                for (int xx = sx0; xx <= sx1; xx++) {
+                    if (mask[base + xx] != 0) {
+                        if (yy < sy0) sy0 = yy;
+                        if (yy > sy1) sy1 = yy;
+                        break;
+                    }
+                }
+            }
+            if (sy1 < sy0) continue;
+            Rec r = recBox(ink, sx0, sy0, sx1, sy1, p);
+            if (!r.has()) continue;
+            okN++;
+            int len = Math.max(1, r.text.length());
+            confSum += r.conf * len;
+            confN += len;
+            if (r.low) anyLow = true;
+            boolean segCjk = hasCjk(r.text);
+            if (sb.length() > 0 && !cjk && !segCjk) sb.append(' ');
+            sb.append(r.text);
+            if (segCjk) cjk = true;
+        }
+        if (sb.length() == 0) return out;
+        out.text = sb.toString();
+        out.raw = out.text;
+        out.conf = confN > 0 ? confSum / confN : 0f;
+        out.low = anyLow || out.conf < OK_LINE_CONF;
+        out.note = "词回退 " + okN + "/" + segs.size() + "段";
+        return out;
+    }
+
+    private static boolean hasCjk(String s) {
+        if (s == null) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 0x2E80) return true;
+        }
+        return false;
+    }
+
+    /** 裁剪行框（pad > 0 时四周加白边）→ 缩到 48 高 → 归一化 → 推理 → CTC 解码（+ 低置信英文词典约束重排）。 */
+    private static Rec recCrop(Bitmap ink, int x0, int y0, int x1, int y1, int pad, Params p) throws Exception {
         int w = x1 - x0 + 1, h = y1 - y0 + 1;
         Bitmap crop = null;
         Bitmap scaled = null;
@@ -559,37 +847,10 @@ public final class HandwritingOcr {
             try (OnnxTensor tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape);
                  OrtSession.Result res = session.run(Collections.singletonMap(INPUT_NAME, tensor))) {
                 float[][][] out = (float[][][]) res.get(0).getValue();
-                if (out == null || out.length == 0) return new Rec("", 0f);
+                if (out == null || out.length == 0) return new Rec();
                 float[][] seq = out[0];
-                StringBuilder sb = new StringBuilder();
-                int prev = -1;
-                double probSum = 0;
-                int probCnt = 0;
-                for (int t = 0; t < seq.length; t++) {
-                    float[] rowP = seq[t];
-                    int best = 0;
-                    float bestP = rowP[0];
-                    for (int c = 1; c < rowP.length; c++) {
-                        if (rowP[c] > bestP) {
-                            bestP = rowP[c];
-                            best = c;
-                        }
-                    }
-                    if (best != 0) {
-                        probSum += bestP;
-                        probCnt++;
-                    }
-                    // CTC：跳过 blank 和相邻重复
-                    if (best != 0 && best != prev) {
-                        sb.append(charOf(best));
-                    }
-                    prev = best;
-                }
-                if (probCnt == 0) return new Rec("", 0f);
-                float avg = (float) (probSum / probCnt);
-                String text = sb.toString();
-                if (avg < MIN_LINE_CONF) return new Rec("", avg);
-                return new Rec(text, avg);
+                if (seq == null || seq.length == 0 || seq[0] == null || seq[0].length == 0) return new Rec();
+                return decode(seq, p);
             }
         } finally {
             if (scaled != null && scaled != crop) {
@@ -605,6 +866,280 @@ public final class HandwritingOcr {
                 }
             }
         }
+    }
+
+    /** 对模型输出（T × C 概率矩阵）做 CTC 贪心解码；低置信 / 有不像词的英文 token 时再跑词典约束 beam 重排。 */
+    private static Rec decode(float[][] seq, Params p) {
+        final int T = seq.length;
+        final int C = seq[0].length;
+        StringBuilder sb = new StringBuilder();
+        int prev = -1;
+        double probSum = 0;
+        int probCnt = 0;
+        double greedyLog = 0;
+        boolean needTop = p.dictBeam && SpellFix.dictReady();
+        int[] topIdx = needTop ? new int[T * BEAM_TOPK] : null;
+        float[] topP = needTop ? new float[T * BEAM_TOPK] : null;
+
+        for (int t = 0; t < T; t++) {
+            float[] rowP = seq[t];
+            int best = 0;
+            float bestP = rowP[0];
+            if (needTop) {
+                int base = t * BEAM_TOPK;
+                for (int k = 0; k < C; k++) {
+                    float pc = rowP[k];
+                    if (k == 0) continue;
+                    if (pc > bestP) {
+                        bestP = pc;
+                        best = k;
+                    }
+                    if (pc > topP[base + BEAM_TOPK - 1]) {
+                        int pos = BEAM_TOPK - 1;
+                        while (pos > 0 && pc > topP[base + pos - 1]) {
+                            topP[base + pos] = topP[base + pos - 1];
+                            topIdx[base + pos] = topIdx[base + pos - 1];
+                            pos--;
+                        }
+                        topP[base + pos] = pc;
+                        topIdx[base + pos] = k;
+                    }
+                }
+            } else {
+                for (int c = 1; c < C; c++) {
+                    float pc = rowP[c];
+                    if (pc > bestP) {
+                        bestP = pc;
+                        best = c;
+                    }
+                }
+            }
+            greedyLog += Math.log(Math.max(bestP, 1e-6f));
+            if (best != 0) {
+                probSum += bestP;
+                probCnt++;
+            }
+            // CTC：跳过 blank 和相邻重复
+            if (best != 0 && best != prev) sb.append(charOf(best));
+            prev = best;
+        }
+        if (probCnt == 0) return new Rec();
+
+        String raw = sb.toString();
+        float avg = (float) (probSum / probCnt);
+        Rec r = new Rec();
+        r.raw = raw;
+        r.conf = avg;
+        String bestText = raw;
+        float bestConf = avg;
+        String note = null;
+        boolean greedyOk = avg >= p.minConf;
+        boolean accept = greedyOk;   // 是否收下：贪心通过阈值，或词典重排找到了更像词的读法
+
+        // 词典约束解码：只对英文行、且贪心结果低置信或含「不像词」的 token 时启用
+        if (needTop && isLatinLine(raw)
+                && (!greedyOk || avg < OK_LINE_CONF || SpellFix.hasUnknownToken(raw))) {
+            BeamHit hit = beamDecode(seq, topIdx, topP, T, (float) greedyLog);
+            if (hit != null) {
+                String bt = applyCase(raw, hit.text);
+                boolean changed = !bt.equalsIgnoreCase(raw);
+                if (!changed) {
+                    if (hit.alt != null && !hit.alt.equalsIgnoreCase(raw)) {
+                        note = "次选 " + clip(applyCase(raw, hit.alt));
+                    }
+                    if (greedyOk && hit.conf > bestConf) bestConf = hit.conf;
+                } else if (hit.conf >= 0.30f && (!greedyOk || SpellFix.hasUnknownToken(raw))) {
+                    // 词典重排给出了更像词的读法：模型对那几个字母的置信度可能偏低，但仍比「认成不成词的串」可信
+                    note = "词典 " + clip(raw) + "→" + clip(bt) + " " + fmt2(hit.conf);
+                    bestText = bt;
+                    bestConf = hit.conf;
+                    accept = true;
+                } else if (hit.alt != null && !hit.alt.equalsIgnoreCase(raw)) {
+                    note = "候选 " + clip(hit.text) + " " + fmt2(hit.conf);
+                }
+            }
+        }
+
+        if (bestText.isEmpty()) {
+            r.conf = avg;
+            return r;
+        }
+        if (!accept) {
+            // 阈值不足且没有可信的词典读法：保留手写，HUD 显示原始候选与置信度
+            r.raw = bestText;
+            r.conf = bestConf;
+            r.note = (note == null ? "" : note + " · ") + "置信不足";
+            return r;
+        }
+        r.text = bestText;
+        r.raw = bestText;
+        r.conf = bestConf;
+        r.low = bestConf < OK_LINE_CONF;
+        if (note != null) r.note = note;
+        else if (r.low) r.note = "低置信";
+        return r;
+    }
+
+    /** 是否是一整行「拉丁字母 / 数字 / 空格」（中文行不走词典约束解码）。 */
+    private static boolean isLatinLine(String s) {
+        if (s == null || s.isEmpty() || s.length() > 120) return false;
+        boolean letter = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) letter = true;
+            else if (c >= '0' && c <= '9' || c == ' ') {
+                // ok
+            } else return false;
+        }
+        return letter;
+    }
+
+    /** 按模型原始输出的大小写风格还原词典重排结果（全大写 → 全大写；首字母大写 → 首字母大写）。 */
+    private static String applyCase(String raw, String fixed) {
+        if (fixed == null || fixed.isEmpty()) return fixed;
+        boolean up = false, lo = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c >= 'A' && c <= 'Z') up = true;
+            else if (c >= 'a' && c <= 'z') lo = true;
+        }
+        if (up && !lo) return fixed.toUpperCase(Locale.ROOT);
+        if (raw.length() > 0 && raw.charAt(0) >= 'A' && raw.charAt(0) <= 'Z') {
+            return Character.toUpperCase(fixed.charAt(0)) + fixed.substring(1);
+        }
+        return fixed;
+    }
+
+    // ---------- 词典约束 beam search ----------
+
+    private static final class BeamHit {
+        final String text;
+        final float conf;
+        final String alt;
+
+        BeamHit(String text, float conf, String alt) {
+            this.text = text;
+            this.conf = conf;
+            this.alt = alt;
+        }
+    }
+
+    private static final class Beam {
+        final String finished; // 已完成的词（含词间空格）
+        final String word;     // 当前词（小写），必为词表中某个词的前缀
+        final int last;        // 上一步类别（-1 = blank / 未知），用于 CTC 折叠
+        final float score;     // 全程 log 概率累加
+        final float emitLog;   // 已发射字母的 log 概率累加（算置信度）
+        final int emitN;
+
+        Beam(String finished, String word, int last, float score, float emitLog, int emitN) {
+            this.finished = finished;
+            this.word = word;
+            this.last = last;
+            this.score = score;
+            this.emitLog = emitLog;
+            this.emitN = emitN;
+        }
+
+        String key() {
+            return finished + '\u0001' + word + '\u0001' + last;
+        }
+    }
+
+    /**
+     * 词典约束的 CTC beam search：每一步只在「非 blank 的 top-K 类别」里展开，
+     * 字母必须让当前词保持为词表前缀（SpellFix.isPrefix 剪枝），空格只在当前词成词时允许。
+     * 最后只在「最后一个词成词（或刚结束一个词）」的 beam 里选总 log 概率最高的。
+     * 返回 null 表示没有合法结果，或合法结果比贪心解码差太多（不只信词典、强行改词）。
+     */
+    private static BeamHit beamDecode(float[][] seq, int[] topIdx, float[] topP, int T, float greedyLog) {
+        final int K = BEAM_TOPK;
+        List<Beam> beams = new ArrayList<>(BEAM_W);
+        beams.add(new Beam("", "", -1, 0f, 0f, 0));
+        for (int t = 0; t < T && !beams.isEmpty(); t++) {
+            float[] rowP = seq[t];
+            float l0 = (float) Math.log(Math.max(rowP[0], 1e-6f));
+            int base = t * K;
+            HashMap<String, Beam> next = new HashMap<>(BEAM_W * 4);
+            for (int bi = 0; bi < beams.size(); bi++) {
+                Beam b = beams.get(bi);
+                // 1) blank
+                putBeam(next, new Beam(b.finished, b.word, -1, b.score + l0, b.emitLog, b.emitN));
+                // 2) 重复上一类（CTC 折叠，不增加字符）
+                if (b.last > 0) {
+                    float pl = rowP[b.last];
+                    if (pl > 1e-7f) {
+                        putBeam(next, new Beam(b.finished, b.word, b.last,
+                                b.score + (float) Math.log(pl), b.emitLog, b.emitN));
+                    }
+                }
+                // 3) 本步的 top-K 非 blank 类别
+                for (int k = 0; k < K; k++) {
+                    int idx = topIdx[base + k];
+                    if (idx <= 0 || idx == b.last) continue;
+                    float pr = topP[base + k];
+                    if (pr < 1e-5f) continue;
+                    String cs = charOf(idx);
+                    if (cs.length() != 1) continue;
+                    char ch = cs.charAt(0);
+                    float lpr = (float) Math.log(pr);
+                    if (ch == ' ') {
+                        if (b.word.isEmpty() || !SpellFix.isKnownWord(b.word)) continue;
+                        String fin = b.finished.isEmpty() ? b.word : b.finished + " " + b.word;
+                        putBeam(next, new Beam(fin, "", idx, b.score + lpr, b.emitLog, b.emitN));
+                    } else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+                        if (b.word.length() >= BEAM_MAX_WORD) continue;
+                        char lc = Character.toLowerCase(ch);
+                        String nw = b.word + lc;
+                        if (!SpellFix.isPrefix(nw)) continue;
+                        putBeam(next, new Beam(b.finished, nw, idx, b.score + lpr, b.emitLog + lpr, b.emitN + 1));
+                    }
+                }
+            }
+            if (next.isEmpty()) { beams = new ArrayList<>(); break; }
+            List<Beam> list = new ArrayList<>(next.values());
+            Collections.sort(list, new Comparator<Beam>() {
+                @Override
+                public int compare(Beam a, Beam b) {
+                    return Float.compare(b.score, a.score);
+                }
+            });
+            if (list.size() > BEAM_W) list = new ArrayList<>(list.subList(0, BEAM_W));
+            beams = list;
+        }
+
+        String best = null, second = null;
+        float bestScore = -Float.MAX_VALUE;
+        float bestConf = 0f;
+        for (int i = 0; i < beams.size(); i++) {
+            Beam b = beams.get(i);
+            String w;
+            if (b.word.isEmpty()) {
+                if (b.finished.isEmpty()) continue;
+                w = b.finished;
+            } else {
+                if (!SpellFix.isKnownWord(b.word)) continue;
+                w = b.finished.isEmpty() ? b.word : b.finished + " " + b.word;
+            }
+            if (best == null) {
+                best = w;
+                bestScore = b.score;
+                bestConf = b.emitN > 0 ? (float) Math.exp(b.emitLog / b.emitN) : 0f;
+            } else if (second == null && !w.equals(best)) {
+                second = w;
+            }
+        }
+        if (best == null) return null;
+        // 词典约束后的总 log 概率不能比贪心差太多：最多允许每个字符付出一点代价（2.5 + 1.2 × 长度）
+        float margin = 2.5f + 1.2f * Math.max(1, best.length());
+        if (bestScore < greedyLog - margin) return null;
+        return new BeamHit(best, bestConf, second);
+    }
+
+    private static void putBeam(HashMap<String, Beam> map, Beam b) {
+        String k = b.key();
+        Beam old = map.get(k);
+        if (old == null || b.score > old.score) map.put(k, b);
     }
 
     /** 类别下标 → 字符：0 是 CTC blank，1..dict.length 是词典，最后一个类别是空格。 */
