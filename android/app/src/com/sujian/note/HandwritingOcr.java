@@ -48,6 +48,20 @@ public final class HandwritingOcr {
     private HandwritingOcr() {
     }
 
+    /** 识别出的一行：文字 + 在墨迹位图中的紧贴墨迹包围盒（px）。 */
+    public static final class Line {
+        public final String text;
+        public final int x0, y0, x1, y1;
+
+        Line(String text, int x0, int y0, int x1, int y1) {
+            this.text = text;
+            this.x0 = x0;
+            this.y0 = y0;
+            this.x1 = x1;
+            this.y1 = y1;
+        }
+    }
+
     /** 识别结果：成功带 text（可能为空串）；失败带中文 error 文案。 */
     public static final class Result {
         public final boolean ok;
@@ -55,23 +69,26 @@ public final class HandwritingOcr {
         public final String error;
         /** 识别出的行数。 */
         public final int lines;
+        /** 逐行结果（含墨迹包围盒），按从上到下顺序。 */
+        public final List<Line> lineList;
         /** 整次识别耗时（毫秒，含模型加载）。 */
         public final long ms;
 
-        private Result(boolean ok, String text, String error, int lines, long ms) {
+        private Result(boolean ok, String text, String error, List<Line> lineList, long ms) {
             this.ok = ok;
             this.text = text;
             this.error = error;
-            this.lines = lines;
+            this.lineList = lineList == null ? Collections.<Line>emptyList() : lineList;
+            this.lines = this.lineList.size();
             this.ms = ms;
         }
 
-        static Result ok(String text, int lines, long ms) {
-            return new Result(true, text == null ? "" : text, null, lines, ms);
+        static Result ok(String text, List<Line> lineList, long ms) {
+            return new Result(true, text == null ? "" : text, null, lineList, ms);
         }
 
         static Result fail(String error, long ms) {
-            return new Result(false, null, error == null || error.isEmpty() ? "未知错误" : error, 0, ms);
+            return new Result(false, null, error == null || error.isEmpty() ? "未知错误" : error, null, ms);
         }
     }
 
@@ -191,11 +208,11 @@ public final class HandwritingOcr {
 
         // 2) 行投影 → 文本行
         List<int[]> lines = splitLines(mask, rowInk, W, H);
-        if (lines.isEmpty()) return Result.ok("", 0, System.currentTimeMillis() - t0);
+        if (lines.isEmpty()) return Result.ok("", null, System.currentTimeMillis() - t0);
 
         // 3) 逐行裁剪 → 缩放 → 推理 → CTC 解码
         StringBuilder out = new StringBuilder();
-        int okLines = 0;
+        List<Line> recognized = new ArrayList<>();
         for (int i = 0; i < lines.size(); i++) {
             int[] b = lines.get(i);
             int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
@@ -212,11 +229,30 @@ public final class HandwritingOcr {
             }
             String line = lineText.toString().trim();
             if (chars == 0 || line.isEmpty()) continue;
+            // 紧贴墨迹的包围盒（splitLines 给的框含 0.28 行高的留白，这里用 mask 收回真实墨迹范围）
+            int tx0 = x1, ty0 = y1, tx1 = x0, ty1 = y0;
+            for (int yy = y0; yy <= y1; yy++) {
+                int base = yy * W;
+                for (int xx = x0; xx <= x1; xx++) {
+                    if (mask[base + xx] != 0) {
+                        if (xx < tx0) tx0 = xx;
+                        if (xx > tx1) tx1 = xx;
+                        if (yy < ty0) ty0 = yy;
+                        if (yy > ty1) ty1 = yy;
+                    }
+                }
+            }
+            if (tx1 < tx0 || ty1 < ty0) {
+                tx0 = x0;
+                ty0 = y0;
+                tx1 = x1;
+                ty1 = y1;
+            }
             if (out.length() > 0) out.append('\n');
             out.append(line);
-            okLines++;
+            recognized.add(new Line(line, tx0, ty0, tx1, ty1));
         }
-        return Result.ok(out.toString(), okLines, System.currentTimeMillis() - t0);
+        return Result.ok(out.toString(), recognized, System.currentTimeMillis() - t0);
     }
 
     /** 行投影切行：连续有墨迹的行合成一段，按字典顺序合并被「点、短横」切开的小段，偏高的段再按谷底切开。 */

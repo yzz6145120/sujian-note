@@ -79,6 +79,7 @@ public final class NoteStore {
     public NoteStore(Context ctx) {
         dir = new File(ctx.getFilesDir(), "notes");
         if (!dir.exists()) dir.mkdirs();
+        Ink.initTextFont(ctx); // 缩略图里的文本对象需要手写楷体
     }
 
     // ---------- 基础 ----------

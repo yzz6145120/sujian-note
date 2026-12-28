@@ -1,7 +1,7 @@
 # 素笺（Sujian）· OPPO Pad Mini 手写笔记
 
 本地优先、不联网的原生 Android 手写笔记 App（纯 Java，无 Gradle / AndroidX / Kotlin；唯一第三方运行时是 ONNX Runtime，只用于手写识别 Beta 在设备本地推理）。
-包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.4.0 · 权限只有 `VIBRATE`（无网络权限）。
+包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.5.0 · 权限只有 `VIBRATE`（无网络权限）。
 
 ## 功能一览
 
@@ -25,7 +25,7 @@
   - **PDF 文档**：`android.graphics.pdf.PdfDocument` 生成，页面按画布比例适配 A4 长边（横图横页 / 竖图竖页、无白边；位图长边超过 2400px 先等比缩小以控制内存），单份导出即一页 → `Download/素笺/<标题>-yyyyMMdd-HHmmss.pdf`（`application/pdf`）；**手稿库多选批量 PDF 自动合并为一个多页 PDF**（空白手稿跳过，文件名为 `素笺手稿合集-<时间>.pdf`）；
   - **无损 JSON**：把原始手稿 JSON 原样写入 `Download/素笺/<标题>-yyyyMMdd-HHmmss.json`（`application/json`），保留全部点列、压感、笔色、粗细、工具、背景与视图设置，可在手稿库「导入」中单选 / 多选重新导入恢复（SAF，无需存储权限；兼容早期导出的 `.sujian` 文件）。
 - **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON；分享内容为**整页画布**（含整张纸张背景与全部笔迹，不是截图或笔迹裁剪图）或对应源文件；分享文件直接以手稿标题命名（`<标题>.<扩展名>`，不加时间戳，`ShareProvider.query` 返回 `DISPLAY_NAME`/`SIZE`）；文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权，支持 `image/png` / `image/jpeg` / `image/webp` / `image/svg+xml` / `application/pdf` / `application/json`）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
-- **手写识别（Beta · 本地）**：菜单「识别手写（Beta）…」用设备本地模型离线识别当前手稿，**不联网、不用账号**。流程：`NoteView.renderOcrInk()` 把笔迹画成白底黑字位图（只含普通笔迹，不含荧光笔与纸纹，长边 ≤2000px）→ 行投影切行（按行高中位数合并小段，行距很窄时按谷底切开，过宽的行按空白处切段）→ 逐行裁成 48px 高 → ONNX Runtime 跑 PP-OCRv4 中文单行识别模型（`assets/ocr/ch_PP-OCRv4_rec.onnx`，词典 `ppocr_keys_v1.txt`）→ CTC 解码。整行平均置信度 < 0.75 的行视为画图/涂改噪声丢弃；结果按行拼成文本，弹「识别结果 · Beta」面板显示行数与本机耗时，可长按局部选中、一键复制全文。模型随 APK 打包，首次识别时加载到内存（约 11 MB），之后复用。
+- **手写识别（Beta · 本地替换）**：菜单「识别手写（Beta）…」用设备本地模型离线识别当前手稿，**不联网、不用账号**，识别完**直接把每行手写替换成手写楷体文字**。流程：`NoteView.renderOcrInk()` 把普通笔迹画成白底黑字位图（不含荧光笔与纸纹，长边 ≤2000px，并带上位图↔世界坐标换算 `OcrFrame`）→ 行投影切行（按行高中位数合并小段，行距很窄时按谷底切开，过宽的行按空白处切段）→ 逐行裁成 48px 高 → ONNX Runtime 跑 PP-OCRv4 中文单行识别模型（`assets/ocr/ch_PP-OCRv4_rec.onnx`，词典 `ppocr_keys_v1.txt`）→ CTC 解码，整行平均置信度 < 0.75 的行视为画图/涂改噪声丢弃 → `NoteView.applyOcrText()` 把每行墨迹框换算回世界坐标，删掉中心落在行框里的普通笔迹，原位插入 `TYPE_TEXT` 文本对象（霞鹜文楷 Lite，`assets/fonts/LXGWWenKaiLite-Regular.ttf`，SIL OFL 1.1）。字号按行高贴合、超宽时最多缩到行宽的 108%，颜色取被替换笔迹的主色。整次替换算**一步撤销**（撤销即恢复手写）；识别不出的行（画图、涂改）原样保留；`renderOcrInk` 只画普通笔迹，已替换的文本不会被再次识别。文本对象支持选区拖动/缩放/改色/复制/删除、橡皮整行擦除、PNG/JPG/WebP/PDF 导出与 SVG 轮廓导出（`Paint.getTextPath` → `Path.approximate` 转 `<path>`，不依赖设备字体）。
 - **设备适配**：沉浸隐藏系统栏、挖孔全屏、`preferredDisplayModeId` 选最高刷新率（144Hz），省电模式切 60Hz 并关底纹 / 高光；横竖屏均自适应（顶栏标题限宽、工具弹层与右侧面板按屏宽收紧、弹层打开时暂隐 HUD 与选区条防遮挡）。
 - **快捷键**：Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Ctrl+Y；P/H/E/V/S；1/2/4；[ ]；T；0；F；+/-；Esc。
 
@@ -44,10 +44,11 @@ android/
       ColorPickerDialog.java 自定义取色对话框（RGB SeekBar + HEX 输入 + 5 色快选）
       SparkView.java         HUD 波形小控件
       Exporters.java         导出格式（PNG/JPG/WebP/SVG/PDF/JSON）定义、位图编码、PDF 生成与多页合并
-      HandwritingOcr.java    手写识别（Beta · 本地）：ONNX Runtime 推理、二值化与行切分、CTC 解码与置信度过滤
+      HandwritingOcr.java    手写识别（Beta · 本地）：ONNX Runtime 推理、二值化与行切分（返回逐行文字+墨迹框）、CTC 解码与置信度过滤
       ShareProvider.java     只读 ContentProvider（cache/share 下的 PNG/JPG/WebP/SVG/PDF/JSON 临时分享给微信）
       Ui.java                dp / 圆角 / 玻璃材质 / 字体 / 图标 tint / 压力条
     assets/ocr/              ch_PP-OCRv4_rec.onnx（10.8MB，PP-OCRv4 中文识别模型）+ ppocr_keys_v1.txt（6623 字词典）
+    assets/fonts/            LXGWWenKaiLite-Regular.ttf（霞鹜文楷 Lite，手写楷体，SIL OFL 1.1）+ OFL.txt
     res/drawable/            22 个 24dp 线性矢量图标 + 自适应启动图标前景
     res/mipmap-anydpi-v26/   自适应启动图标
     res/values/colors.xml
@@ -61,7 +62,7 @@ tools/
 
 ```bash
 bash android/build_apk.sh
-# 产物: android/build/sujian-1.4.0.apk
+# 产物: android/build/sujian-1.5.0.apk
 ```
 
 构建链为「零 Gradle」手工流水线，需要以下本地工具（均不入库）：
@@ -85,26 +86,25 @@ bash android/build_apk.sh
 ```bash
 ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自带 adb，不在 PATH
 "$ADB" devices                                            # 确认设备在线
-"$ADB" install -r android/build/sujian-1.4.0.apk
+"$ADB" install -r android/build/sujian-1.5.0.apk
 "$ADB" shell am start -n com.sujian.note/.MainActivity
 ```
 
-## 手写识别（Beta · 本地）
+## 手写识别（Beta · 本地替换）
 
-菜单 ⋯ →「识别手写（Beta）…」：在设备本地做离线推理，不联网、不需要任何账号/密钥。
+菜单 ⋯ →「识别手写（Beta）…」：在设备本地做离线推理，不联网、不需要任何账号/密钥；识别完成后**直接把手写替换成手写楷体文字**（整次替换可一步撤销）。
 
 - **模型与引擎**：`assets/ocr/ch_PP-OCRv4_rec.onnx`（PaddleOCR PP-OCRv4 中文识别模型，Apache-2.0，10.8MB）+ `ppocr_keys_v1.txt`（6623 字词典），推理用 ONNX Runtime Android 1.18.0（`ai.onnxruntime`，只打包 `arm64-v8a` 的 `libonnxruntime.so` 与 `libonnxruntime4j_jni.so`）。首次识别把模型读进内存建 session，之后复用。
-- **输入**：`NoteView.renderOcrInk()` 直接按笔迹包围盒画一张白底黑字位图（只画普通笔迹，跳过荧光笔；不带纸纹/背景色，所以「点阵/横格/空白」三种背景识别效果一致），长边 ≤2000px、最多 9MP。
-- **切行**（`HandwritingOcr.splitLines`）：行投影 → 连续有墨迹的行成段 → 行高取各段高度中位数 → 间距 ≤ 0.30 行高的小段（点、短横）合并 → 高度 > 1.45 行高的段按「墨迹最少的行」切开（行距很窄时也能分开，且要求存在明显谷底，大标题不会被腰斩）→ 每行取左右边界并外扩 0.28 行高留白；过宽（>1400px）的行在墨迹最少的列切成几段分别识别。
+- **字体**：`assets/fonts/LXGWWenKaiLite-Regular.ttf`（霞鹜文楷 Lite v1.530，SIL OFL 1.1，许可证随附 `OFL.txt`），启动时 `Typeface.createFromAsset` 加载进 `Ink`，用于渲染 `TYPE_TEXT` 文本对象。
+- **输入**：`NoteView.renderOcrInk()` 直接按笔迹包围盒画一张白底黑字位图（只画普通笔迹，跳过荧光笔与文本对象；不带纸纹/背景色，所以「点阵/横格/空白」三种背景识别效果一致），长边 ≤2000px、最多 9MP，并记录位图↔世界的换算（`OcrFrame{x0,y0,scale}`）。
+- **切行**（`HandwritingOcr.splitLines`）：行投影 → 连续有墨迹的行成段 → 行高取各段高度中位数 → 间距 ≤ 0.30 行高的小段（点、短横）合并 → 高度 > 1.45 行高的段按「墨迹最少的行」切开（行距很窄时也能分开，且要求存在明显谷底，大标题不会被腰斩）→ 每行取左右边界并外扩 0.28 行高留白；过宽（>1400px）的行在墨迹最少的列切成几段分别识别。识别成功后再按 mask 收回该行**紧贴墨迹的包围盒**（`Result.lineList` 里的 `Line{x0,y0,x1,y1}`）。
 - **推理**：每行裁出后缩到高 48px（宽按比例、向上取 8 的倍数，≤2048px）→ BGR 归一化 `(v/255-0.5)/0.5` → `x:[1,3,48,W]` → 输出 `[1,T,6625]` 逐帧 argmax → CTC 去重去 blank → 映射词典（0=blank，1..6623=词典，6624=空格）。
-- **置信度过滤**：整行平均概率 < 0.75 视为画图/涂改等噪声丢弃；结果面板显示「N 行 · 本机离线识别 X ms/s」。
-- **失败面板**：关闭 / 重试；错误文案中文（模型缺失、内存不足、推理异常等）。
-- **隐私**：整条链路无网络代码，Manifest 只剩 `VIBRATE` 一个权限；识别结果只进剪贴板 / 面板，不写盘、不回写画布。
-- **已知限制（Beta）**：
-  - 按横向文本行切分：竖排、表格、大段画图/公式块分不开；行内字距极端稀疏或行距极端拥挤时可能切错。
-  - 公式里的 Δ / α / 上下标、连笔草书容易认错（模型词典里没有 Δ 等符号）；中英混排会保留空格。
-  - 字写大一点、一行别太长、字与字留一点空隙，识别率明显更高。
-  - 只识别当前手稿，不批量、无手写结果回填画布。
+- **置信度过滤**：整行平均概率 < 0.75 视为画图/涂改等噪声丢弃，该行手写保持原样。
+- **替换**（`NoteView.applyOcrText`）：每行墨迹框按 `world = frame.x0 + px / frame.scale` 换算回世界坐标；包围盒中心落在行框（上下外扩 18% 行高）内的普通笔迹会被删除，同一位置插入 `TYPE_TEXT` 文本对象（`Ink.makeTextStroke`：先用 100 号字量字形墨迹框，按行高定字号，宽度不是硬约束、最多容忍超出 8%，真太长才等比缩小并垂直居中；颜色取该行被删笔迹的主色）；整次替换只压一条撤销记录，撤销即可恢复手写；识别不出的行和画图原样保留；一行都替换不了时不做任何改动。
+- **文本对象的通用行为**：`TYPE_TEXT` 作为 `Ink.Stroke` 的第三种类型（`t:2`，`x` 存文字，`p` 存 {锚点x, 基线y, 字号}），跟随手稿 JSON / 撤销快照保存；支持套索选中、拖动、四角缩放（字号同比放大缩小）、改色、复制、删除；橡皮碰到即整行擦除（可撤销）；缩略图、PNG/JPG/WebP/PDF 导出都走 `Ink.drawStroke` 直接 `drawText`；SVG 导出把整行取成字形轮廓（`Paint.getTextPath` + `Path.approximate`）写为 `<path>`，不依赖查看端字体。
+- **失败面板**：关闭 / 重试；错误文案中文（模型缺失、内存不足、推理异常等）。没识别出文字或没有可替换笔迹时只弹 toast。
+- **隐私**：整条链路无网络代码，Manifest 只剩 `VIBRATE` 一个权限；识别结果只存在手稿里，不写盘以外的地方。
+- **已知限制（Beta）**：按横向文本行切分，竖排、表格、大段画图/公式块分不开；行内字距极端稀疏或行距极端拥挤时可能切错；公式里的 Δ / α / 上下标、连笔草书容易认错（模型词典里没有 Δ 等符号）；字体 Lite 版只覆盖常用字，极生僻字可能显示为方框；只识别当前手稿，不批量。
 
 ## 数据格式（v2）
 

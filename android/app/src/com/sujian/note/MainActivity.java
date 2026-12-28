@@ -3,7 +3,6 @@ package com.sujian.note;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -2378,7 +2377,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
                 + "【手写识别（Beta · 本地）】\n"
                 + "· 菜单 ⋯ →「识别手写（Beta）…」：用设备本地的 PP-OCRv4 模型离线识别当前页，不联网、不登录、模型随安装包自带\n"
-                + "· 只把普通笔迹转成白底黑字再切行识别（不看纸纹、不算荧光笔），返回文字可长按局部选中、一键复制全文\n"
+                + "· 识别完直接把认出的每行手写擦掉、原位换成手写楷体（霞鹜文楷）印刷文字；整次替换算一步撤销，撤销即恢复手写\n"
+                + "· 只识别普通笔迹（不看纸纹、不算荧光笔）；识别不出的行（画图、涂改）原样保留\n"
                 + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
                 + "· 公式中的 Δ / α / 上下标和潦草连笔容易认错，认不出时把字写大、写开一点再试\n\n"
                 + "【横竖屏】\n"
@@ -3095,7 +3095,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 exportNotesLossless(Collections.singletonList(curId), true);
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_ocr, "识别手写（Beta）…", "设备本地识别 · 不联网 · 只识别当前页笔迹", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_ocr, "识别手写（Beta）…", "本地识别 · 识别后直接替换为手写楷体文字 · 可撤销", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
@@ -3145,7 +3145,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.4.0 · 本地保存 · 不联网 · 手写识别在本机运行", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.5.0 · 本地保存 · 不联网 · 手写识别替换为楷体", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
@@ -3199,7 +3199,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     // ---------- 手写识别（Beta · 本地） ----------
-    /** 识别入口：把当前页渲染成白底黑字的墨迹位图，交给设备本地模型识别（不联网）。 */
+    /** 识别入口：渲染白底黑字墨迹位图 → 设备本地推理；识别完直接把笔迹替换成手写楷体文字（可撤销）。 */
     private void startOcr() {
         if (nv == null || nv.strokeCount() == 0) {
             toast("画布为空，无法识别");
@@ -3209,104 +3209,55 @@ public class MainActivity extends Activity implements NoteView.Listener {
             toast("正在识别中，请稍候…");
             return;
         }
-        final Bitmap bmp;
+        if (nv.penStrokeCount() == 0) {
+            toast("没有可识别的手写笔迹");
+            return;
+        }
+        final NoteView.OcrFrame frame;
         try {
-            bmp = nv.renderOcrInk();
+            frame = nv.renderOcrInk();
         } catch (Throwable t) {
             toast("识别失败：无法渲染当前页");
             return;
         }
-        if (bmp == null) {
+        if (frame == null || frame.bmp == null) {
             toast("画布为空，无法识别");
             return;
         }
-        final String title = curTitle;
         ocrBusy = true;
         toast("正在本地识别手写，请稍候…");
         new Thread(new Runnable() {
             @Override
             public void run() {
-                final HandwritingOcr.Result r = HandwritingOcr.recognize(MainActivity.this, bmp);
+                final HandwritingOcr.Result r = HandwritingOcr.recognize(MainActivity.this, frame.bmp);
                 try {
-                    bmp.recycle();
+                    frame.bmp.recycle();
                 } catch (Throwable ignored) {
                 }
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
                         ocrBusy = false;
-                        if (r.ok) showOcrResult(title, r);
-                        else showOcrError(r.error);
+                        if (!r.ok) {
+                            showOcrError(r.error);
+                            return;
+                        }
+                        if (r.lines == 0) {
+                            toast("没有识别出文字：把字写大一点、一行别写太长再试");
+                            return;
+                        }
+                        int n = nv == null ? 0 : nv.applyOcrText(frame, r);
+                        if (n <= 0) {
+                            toast("识别到 " + r.lines + " 行，但没找到可替换的手写区域");
+                            return;
+                        }
+                        long ms = r.ms;
+                        String cost = ms < 1000 ? ms + " ms" : String.format(java.util.Locale.US, "%.1f s", ms / 1000f);
+                        toast("已把 " + n + " 行手写替换为楷体文字 · " + cost + " · 可撤销");
                     }
                 });
             }
         }, "sujian-ocr").start();
-    }
-
-    /** 识别结果面板：文字可长按选中，可一键复制全文。 */
-    private void showOcrResult(String title, HandwritingOcr.Result r) {
-        final String text = r.text;
-        final Dialog dl = new Dialog(this);
-        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout box = panelBox();
-        TextView t = text("识别结果 · Beta", 16f, Ui.TEXT_MAIN);
-        t.setTypeface(Ui.serifBold());
-        box.addView(t);
-
-        final boolean empty = text == null || text.trim().isEmpty();
-        int lines = empty ? 0 : r.lines;
-        long ms = r.ms;
-        String cost = ms < 1000 ? ms + " ms" : String.format(java.util.Locale.US, "%.1f s", ms / 1000f);
-        String head = empty ? "没有识别出文字：把字写大一点、一行别写太长再试"
-                : "「" + safeName(title) + "」· " + lines + " 行 · 本机离线识别 " + cost + " · 长按文字可局部选中";
-        TextView sub = text(head, 11f, Ui.TEXT_SUB);
-        LinearLayout.LayoutParams slp0 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        slp0.topMargin = Ui.dpi(this, 4f);
-        box.addView(sub, slp0);
-
-        if (!empty) {
-            ScrollView sv = new ScrollView(this);
-            TextView body = text(text, 13.5f, Ui.TEXT_MAIN);
-            body.setTextIsSelectable(true);
-            body.setLineSpacing(Ui.dp(this, 3f), 1f);
-            body.setPadding(Ui.dpi(this, 12f), Ui.dpi(this, 10f), Ui.dpi(this, 12f), Ui.dpi(this, 10f));
-            body.setBackground(Ui.rrStroke(0x1FFFFFFF, 12f * d, 0x33FFFFFF, 1f * d));
-            sv.addView(body, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dpi(this, 240f));
-            slp.topMargin = Ui.dpi(this, 10f);
-            box.addView(sv, slp);
-        }
-
-        LinearLayout btns = ocrBtnRow();
-        TextView close = ocrPill("关闭", false);
-        close.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                dl.dismiss();
-            }
-        });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.rightMargin = Ui.dpi(this, 10f);
-        btns.addView(close, clp);
-        if (!empty) {
-            TextView copy = ocrPill("复制全文", true);
-            copy.setOnClickListener(new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    try {
-                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("素笺手写识别", text));
-                        toast("已复制到剪贴板");
-                    } catch (Throwable th) {
-                        toast("复制失败");
-                    }
-                    dl.dismiss();
-                }
-            });
-            btns.addView(copy);
-        }
-        box.addView(btns);
-        presentPanel(dl, box, 400f);
     }
 
     /** 识别失败面板：关闭 / 重试。 */

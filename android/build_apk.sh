@@ -23,7 +23,7 @@ APKSIG_JAR="$TOOLS/dl/apksig.jar"
 KS="$ROOT/android/keystore/sujian.p12"
 KS_PASS="sujian2026"
 KS_ALIAS="sujian"
-NAME="sujian-1.4.0"
+NAME="sujian-1.5.0"
 OUT="$BUILD/$NAME.apk"
 
 echo "==> 0/6 清理并准备目录"
@@ -49,7 +49,7 @@ esac
 echo "==> 1/6 aapt2 compile"
 "$AAPT2" compile --dir "$SRC/res" -o "$BUILD/res.zip"
 
-echo "==> 2/6 aapt2 link（含 assets：OCR 模型与词典）"
+echo "==> 2/6 aapt2 link（含 assets：OCR 模型与词典、手写楷体字体）"
 "$AAPT2" link -o "$BUILD/base.apk" \
     -I "$ANDROID_JAR" \
     -A "$SRC/assets" \
@@ -57,7 +57,7 @@ echo "==> 2/6 aapt2 link（含 assets：OCR 模型与词典）"
     --java "$BUILD/gen" \
     "$BUILD/res.zip" \
     --min-sdk-version 29 --target-sdk-version 35 \
-    --version-code 140 --version-name 1.4.0 \
+    --version-code 150 --version-name 1.5.0 \
     --auto-add-overlay
 
 echo "==> 3/6 javac (source/target 8)"

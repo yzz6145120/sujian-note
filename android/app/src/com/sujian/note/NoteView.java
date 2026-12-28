@@ -264,6 +264,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         this.vs = density;
         this.vsMin = Ink.ZOOM_MIN * density;
         this.vsMax = Ink.ZOOM_MAX * density;
+        Ink.initTextFont(ctx); // 手写楷体（识别替换用），尽早加载
         this.holder = getHolder();
         this.holder.addCallback(this);
         this.saveExec = Executors.newSingleThreadExecutor(r -> {
@@ -1833,6 +1834,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 s.pts[i + 1] = selScaleAy + (o[i + 1] - selScaleAy) * f;
                 s.pts[i + 2] = o[i + 2];
             }
+            // 文本对象：字号一起缩放（pts[2] 是字号）
+            if (s.type == Ink.TYPE_TEXT && s.n > 0) s.pts[2] = o[2] * f;
             Ink.invalidate(s);
         }
         layersDirty = true;
@@ -1855,6 +1858,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     s.pts[i] = cx + (s.pts[i] - cx) * factor;
                     s.pts[i + 1] = cy + (s.pts[i + 1] - cy) * factor;
                 }
+                if (s.type == Ink.TYPE_TEXT && s.n > 0) s.pts[2] = s.pts[2] * factor;
                 Ink.invalidate(s);
             }
             layersDirty = true;
@@ -2699,7 +2703,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     public boolean selectionHasPen() {
         synchronized (lock) {
             for (Ink.Stroke s : strokes) {
-                if (selIds.contains(s.id) && s.type == Ink.TYPE_PEN) return true;
+                if (selIds.contains(s.id) && (s.type == Ink.TYPE_PEN || s.type == Ink.TYPE_TEXT)) return true;
             }
             return false;
         }
@@ -2795,7 +2799,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             boolean any = false;
             for (Ink.Stroke s : strokes) {
                 if (!selIds.contains(s.id)) continue;
-                if ((s.type == Ink.TYPE_PEN && penToo) || (s.type == Ink.TYPE_HL && hlToo)) {
+                if (((s.type == Ink.TYPE_PEN || s.type == Ink.TYPE_TEXT) && penToo) || (s.type == Ink.TYPE_HL && hlToo)) {
                     if ((s.color | 0xFF000000) != color) {
                         any = true;
                         break;
@@ -2807,7 +2811,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             int cnt = 0;
             for (Ink.Stroke s : strokes) {
                 if (!selIds.contains(s.id)) continue;
-                if ((s.type == Ink.TYPE_PEN && penToo) || (s.type == Ink.TYPE_HL && hlToo)) {
+                if (((s.type == Ink.TYPE_PEN || s.type == Ink.TYPE_TEXT) && penToo) || (s.type == Ink.TYPE_HL && hlToo)) {
                     s.color = color;
                     Ink.invalidate(s);
                     cnt++;
@@ -2877,11 +2881,17 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
+    /** OCR 墨迹位图 + 位图坐标与世界的换算：px = (world - x0) * scale。 */
+    public static final class OcrFrame {
+        public Bitmap bmp;
+        public float x0, y0, scale;
+    }
+
     /**
      * 本地 OCR 专用墨迹位图：白底黑字、无纸纹、只画普通笔迹（荧光笔不算），长边 ≤ 2000px。
      * 与导出位图分离，保证「空白 / 点阵 / 横格」三种背景识别效果一致。无笔迹返回 null。
      */
-    public Bitmap renderOcrInk() {
+    public OcrFrame renderOcrInk() {
         synchronized (lock) {
             if (strokes.isEmpty()) return null;
             float[] bb = Ink.contentBBox(strokes);
@@ -2918,8 +2928,120 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 Ink.drawStroke(c, st, p);
             }
             c.restore();
-            return bmp;
+            OcrFrame f = new OcrFrame();
+            f.bmp = bmp;
+            f.x0 = x0;
+            f.y0 = y0;
+            f.scale = s;
+            return f;
         }
+    }
+
+    /** 画布上还能识别手写的普通笔迹数（文本对象不算）。 */
+    public int penStrokeCount() {
+        synchronized (lock) {
+            int c = 0;
+            for (Ink.Stroke st : strokes) {
+                if (st != null && st.type == Ink.TYPE_PEN && st.n > 0) c++;
+            }
+            return c;
+        }
+    }
+
+    /**
+     * 识别完成后直接替代：删掉每行识别区域里的手写笔迹，原位换成手写楷体文本对象（TYPE_TEXT）。
+     * 整次替换算一步撤销（撤销即恢复手写）；返回替换的行数。
+     */
+    public int applyOcrText(OcrFrame frame, HandwritingOcr.Result res) {
+        if (frame == null || res == null || !res.ok || res.lineList == null || res.lineList.isEmpty()) return 0;
+        int placed;
+        synchronized (lock) {
+            if (strokes.isEmpty() || frame.scale <= 0f) return 0;
+            Ink.initTextFont(ctx);
+            final int n = res.lineList.size();
+            float[] lx0 = new float[n], ly0 = new float[n], lx1 = new float[n], ly1 = new float[n];
+            String[] ltext = new String[n];
+            int valid = 0;
+            for (int i = 0; i < n; i++) {
+                HandwritingOcr.Line ln = res.lineList.get(i);
+                if (ln == null || ln.text == null) continue;
+                String txt = ln.text.trim();
+                if (txt.isEmpty()) continue;
+                lx0[valid] = frame.x0 + ln.x0 / frame.scale;
+                ly0[valid] = frame.y0 + ln.y0 / frame.scale;
+                lx1[valid] = frame.x0 + (ln.x1 + 1) / frame.scale;
+                ly1[valid] = frame.y0 + (ln.y1 + 1) / frame.scale;
+                ltext[valid] = txt;
+                valid++;
+            }
+            if (valid == 0) return 0;
+
+            // 1) 找出被识别区域覆盖的普通笔迹：笔画包围盒中心落在某行的墨迹框里（上下外扩 18% 行高）
+            boolean[] kill = new boolean[strokes.size()];
+            int[] lineColors = new int[valid];
+            int[] lineVotes = new int[valid];
+            for (int k = 0; k < valid; k++) lineColors[k] = -1;
+            int removed = 0;
+            float[] sb = new float[4];
+            for (int i = 0; i < strokes.size(); i++) {
+                Ink.Stroke st = strokes.get(i);
+                if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
+                Ink.pointBBox(st, sb);
+                float cx = (sb[0] + sb[2]) * 0.5f;
+                float cy = (sb[1] + sb[3]) * 0.5f;
+                int hit = -1;
+                for (int k = 0; k < valid; k++) {
+                    float h = Math.max(1f, ly1[k] - ly0[k]);
+                    float m = h * 0.18f;
+                    if (cx >= lx0[k] - m && cx <= lx1[k] + m && cy >= ly0[k] - m && cy <= ly1[k] + m) {
+                        hit = k;
+                        break;
+                    }
+                }
+                if (hit < 0) continue;
+                kill[i] = true;
+                removed++;
+                // Boyer–Moore 投票取该行的主色（通常是黑色）
+                int col = st.color & 0xFFFFFF;
+                if (lineColors[hit] == -1) {
+                    lineColors[hit] = col;
+                    lineVotes[hit] = 1;
+                } else if (lineColors[hit] == col) {
+                    lineVotes[hit]++;
+                } else if (--lineVotes[hit] == 0) {
+                    lineColors[hit] = col;
+                    lineVotes[hit] = 1;
+                }
+            }
+            if (removed == 0) return 0;
+
+            pushHistoryLocked();
+            // 2) 删掉旧的手写笔迹
+            ArrayList<Ink.Stroke> kept = new ArrayList<>(strokes.size() + valid);
+            for (int i = 0; i < strokes.size(); i++) {
+                if (!kill[i]) kept.add(strokes.get(i));
+            }
+            strokes = kept;
+            // 3) 原位放入手写楷体文本（每个识别行一个文本对象）
+            for (int k = 0; k < valid; k++) {
+                int color = lineColors[k] >= 0 ? (0xFF000000 | lineColors[k]) : Ink.parseColor(Ink.PEN_COLORS[0]);
+                Ink.Stroke t = Ink.makeTextStroke(ltext[k], lx0[k], ly0[k], lx1[k] - lx0[k], ly1[k] - ly0[k], color);
+                strokes.add(t);
+            }
+            placed = valid;
+            selIds.clear();
+            selOrig.clear();
+            live = null;
+            closureCand = false;
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            notifyContentLocked();
+            dirty = true;
+            lock.notifyAll();
+        }
+        hapticLocked(8);
+        return placed;
     }
 
     // ---------- HUD 波形 ----------

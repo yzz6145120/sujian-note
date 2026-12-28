@@ -1,11 +1,14 @@
 package com.sujian.note;
 
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.Shader;
+import android.graphics.Typeface;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -53,6 +56,10 @@ public final class Ink {
 
     public static final int TYPE_PEN = 0;
     public static final int TYPE_HL = 1;
+    /** 文本对象（识别替换后生成）：pts = {x, y, 字号}，x/y 是 drawText 的基线锚点，text 存文字内容。 */
+    public static final int TYPE_TEXT = 2;
+    /** 识别替换用的手写楷体（霞鹜文楷 Lite，SIL OFL 1.1）。 */
+    public static final String TEXT_FONT_ASSET = "fonts/LXGWWenKaiLite-Regular.ttf";
 
     // 背景纸：点阵 / 横格线 / 空白 + 背景色
     public static final int PAPER_DOT = 0;
@@ -125,8 +132,9 @@ public final class Ink {
         public int color;    // ARGB
         public int size;     // 0..2
         public int tp;       // 位掩码：1 笔锋开, 2 起笔收细, 4 收笔收细
-        public float[] pts;  // x, y, p 三元组（世界坐标 + 0..1 压感）
+        public float[] pts;  // x, y, p 三元组（世界坐标 + 0..1 压感）；TYPE_TEXT 时为 {x, y, 字号}
         public int n;        // 点数
+        public String text;  // TYPE_TEXT 的文字内容（其余类型为 null）
 
         // 渲染缓存（世界坐标路径；修改笔迹后需 invalidate）
         public transient Path path;
@@ -159,6 +167,7 @@ public final class Ink {
             c.size = size;
             c.tp = tp;
             c.n = n;
+            c.text = text;
             if (pts != null) {
                 c.pts = new float[Math.max(3, n * 3)];
                 System.arraycopy(pts, 0, c.pts, 0, Math.min(pts.length, n * 3));
@@ -172,6 +181,112 @@ public final class Ink {
     public static void invalidate(Stroke s) {
         s.path = null;
         s.pathValid = false;
+    }
+
+    // ---------- 手写楷体文本（TYPE_TEXT） ----------
+    private static Typeface textTypeface;
+    private static Paint textMeasurePaint;
+
+    /** 加载手写楷体（幂等，失败时退回系统衬线体；应用启动时尽早调用）。 */
+    public static boolean initTextFont(Context ctx) {
+        if (textTypeface != null) return true;
+        if (ctx == null) return false;
+        synchronized (Ink.class) {
+            if (textTypeface != null) return true;
+            try {
+                Typeface tf = Typeface.createFromAsset(ctx.getApplicationContext().getAssets(), TEXT_FONT_ASSET);
+                if (tf != null) {
+                    textTypeface = tf;
+                    Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                    p.setTypeface(tf);
+                    textMeasurePaint = p;
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    public static boolean hasTextFont() {
+        return textTypeface != null;
+    }
+
+    private static Paint textPaint() {
+        Paint p = textMeasurePaint;
+        if (p == null) {
+            p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            textMeasurePaint = p;
+        }
+        p.setTypeface(textTypeface != null ? textTypeface : Typeface.SERIF);
+        return p;
+    }
+
+    /** TYPE_TEXT 的字号（pts[2]）。 */
+    public static float textSizeOf(Stroke s) {
+        if (s == null || s.pts == null || s.n < 1 || s.pts.length < 3) return 24f;
+        float fs = s.pts[2];
+        return fs > 1f ? fs : 24f;
+    }
+
+    /** TYPE_TEXT 的墨迹包围盒 [l, t, r, b]（世界坐标）；空文本返回 0 框。 */
+    public static void textBox(Stroke s, float[] out) {
+        out[0] = out[1] = out[2] = out[3] = 0f;
+        if (s == null || s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
+        float fs = textSizeOf(s);
+        Paint p = textPaint();
+        p.setTextSize(fs);
+        float x = s.pts[0], y = s.pts[1];
+        Rect r = new Rect();
+        p.getTextBounds(s.text, 0, s.text.length(), r);
+        if (r.width() <= 0 || r.height() <= 0) {
+            float w = p.measureText(s.text);
+            Paint.FontMetrics fm = p.getFontMetrics();
+            out[0] = x;
+            out[1] = y + fm.ascent;
+            out[2] = x + w;
+            out[3] = y + fm.descent;
+            return;
+        }
+        out[0] = x + r.left;
+        out[1] = y + r.top;
+        out[2] = x + r.right;
+        out[3] = y + r.bottom;
+    }
+
+    /**
+     * 生成一个 TYPE_TEXT 文本对象：让字形墨迹框落在 (left, top, left+boxW, top+boxH) 内。
+     * 字号按「高度贴合」取，字太宽时按宽度上限收一点并保持垂直居中；不能识别时也要给出合理锚点。
+     */
+    public static Stroke makeTextStroke(String text, float left, float top, float boxW, float boxH, int color) {
+        Stroke s = new Stroke();
+        s.id = newId();
+        s.type = TYPE_TEXT;
+        s.color = color | 0xFF000000;
+        s.tp = 0;
+        s.size = 0;
+        s.text = text == null ? "" : text;
+        if (boxW < 1f) boxW = 1f;
+        if (boxH < 1f) boxH = 1f;
+        Paint p = textPaint();
+        p.setTextSize(100f);
+        Rect r = new Rect();
+        p.getTextBounds(s.text, 0, s.text.length(), r);
+        float h100 = r.height() > 0 ? r.height() : 80f;
+        float w100 = r.width() > 0 ? r.width() : Math.max(1f, p.measureText(s.text));
+        float fs = 100f * boxH / h100;
+        float maxFs = 100f * boxW / w100;
+        // 宽度不是硬约束：中文手写往往比印刷体宽，最多容忍超出 8%，真太长才缩
+        if (fs > maxFs * 1.08f) fs = maxFs * 1.08f;
+        if (fs < 6f) fs = 6f;
+        float k = fs / 100f;
+        float inkH = h100 * k;
+        float inkTop = top + (boxH - inkH) * 0.5f;
+        float dx = left - r.left * k;
+        float baseY = inkTop - r.top * k;
+        s.pts = new float[]{dx, baseY, fs};
+        s.n = 1;
+        return s;
     }
 
     // ---------- 颜色工具 ----------
@@ -554,6 +669,14 @@ public final class Ink {
     /** 在已设定好坐标变换的画布上绘制一笔（paint 需为 FILL 且颜色已设）。 */
     public static void drawStroke(Canvas c, Stroke s, Paint paint) {
         paint.setStyle(Paint.Style.FILL);
+        if (s.type == TYPE_TEXT) {
+            if (s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
+            paint.setTypeface(textTypeface != null ? textTypeface : Typeface.SERIF);
+            paint.setTextSize(textSizeOf(s));
+            paint.setAntiAlias(true);
+            c.drawText(s.text, s.pts[0], s.pts[1], paint);
+            return;
+        }
         if (s.n <= 0) return;
         Path p = pathOf(s);
         if (s.n == 1) {
@@ -752,11 +875,45 @@ public final class Ink {
         // 墨迹层
         sb.append("<g>\n");
         for (Stroke s : strokes) {
-            if (s != null && s.type != TYPE_HL) appendSvgStroke(sb, s);
+            if (s == null) continue;
+            if (s.type == TYPE_TEXT) appendSvgText(sb, s);
+            else if (s.type != TYPE_HL) appendSvgStroke(sb, s);
         }
         sb.append("</g>\n");
         sb.append("</g>\n</svg>\n");
         return sb.toString();
+    }
+
+    /**
+     * 文本对象的 SVG 表达：用手写楷体把整行字取成字形轮廓，再把轮廓（含孔洞，nonzero 填充）转成 path，
+     * 不依赖查看 SVG 的设备是否装了该字体。
+     */
+    private static void appendSvgText(StringBuilder sb, Stroke s) {
+        if (s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
+        try {
+            Path p = new Path();
+            Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            tp.setTypeface(textTypeface != null ? textTypeface : Typeface.SERIF);
+            tp.setTextSize(textSizeOf(s));
+            tp.getTextPath(s.text, 0, s.text.length(), s.pts[0], s.pts[1], p);
+            float[] approx = p.approximate(0.3f);
+            if (approx == null || approx.length < 6) return;
+            StringBuilder d = new StringBuilder(approx.length * 6);
+            float prev = -1f;
+            for (int i = 0; i + 2 < approx.length; i += 3) {
+                float frac = approx[i];
+                float x = approx[i + 1];
+                float y = approx[i + 2];
+                if (i == 0 || frac <= prev) d.append('M');
+                else d.append('L');
+                d.append(svgN(x)).append(' ').append(svgN(y));
+                prev = frac;
+            }
+            sb.append("<path d=\"").append(d).append("\" fill=\"#")
+                    .append(String.format(Locale.US, "%06x", s.color & 0xFFFFFF))
+                    .append("\" fill-rule=\"nonzero\"/>\n");
+        } catch (Throwable ignored) {
+        }
     }
 
     /**
@@ -859,11 +1016,12 @@ public final class Ink {
             p.setAlpha(Math.round(HL_ALPHA * 255f));
             drawStroke(c, st, p);
         }
-        // 墨迹
+        // 墨迹（含识别替换后的文本对象）
         p.setBlendMode(android.graphics.BlendMode.SRC_OVER);
         p.setAlpha(255);
         for (Stroke st : strokes) {
-            if (st == null || st.type != TYPE_PEN || st.n <= 0) continue;
+            if (st == null || st.type == TYPE_HL || st.n <= 0) continue;
+            if (st.type != TYPE_PEN && st.type != TYPE_TEXT) continue;
             p.setColor(st.color | 0xFF000000);
             drawStroke(c, st, p);
         }
@@ -874,6 +1032,10 @@ public final class Ink {
     // ---------- 几何 ----------
     /** 笔画包围盒（含笔宽半宽），out[4] = {minx, miny, maxx, maxy}。 */
     public static void bboxOf(Stroke s, float[] out) {
+        if (s.type == TYPE_TEXT) {
+            textBox(s, out);
+            return;
+        }
         float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE;
         float maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
         for (int i = 0; i < s.n; i++) {
@@ -896,6 +1058,10 @@ public final class Ink {
 
     /** 点中心包围盒（不含笔宽）。 */
     public static void pointBBox(Stroke s, float[] out) {
+        if (s.type == TYPE_TEXT) {
+            textBox(s, out);
+            return;
+        }
         float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE;
         float maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
         for (int i = 0; i < s.n; i++) {
@@ -1014,6 +1180,8 @@ public final class Ink {
      */
     public static List<Stroke> eraseCapsule(Stroke s, float[] cx, float[] cy, int cn, float r) {
         if (s == null || s.n <= 0 || cn <= 0) return null;
+        // 文本对象不做逐字擦除：橡皮碰到整行就整行去掉（可撤销）
+        if (s.type == TYPE_TEXT) return textTouched(s, cx, cy, cn, r) ? new ArrayList<Stroke>() : null;
         boolean[] kill = new boolean[s.n];
         float r2 = r * r;
         boolean any = false;
@@ -1062,6 +1230,7 @@ public final class Ink {
     /** 整笔擦除判定：任意点落入胶囊（或笔身宽半宽内）即命中。 */
     public static boolean touchCapsule(Stroke s, float[] cx, float[] cy, int cn, float r) {
         if (s == null || s.n <= 0 || cn <= 0) return false;
+        if (s.type == TYPE_TEXT) return textTouched(s, cx, cy, cn, r);
         for (int i = 0; i < s.n; i++) {
             float x = s.pts[i * 3];
             float y = s.pts[i * 3 + 1];
@@ -1073,6 +1242,18 @@ public final class Ink {
                 float dy = y - cy[k];
                 if (dx * dx + dy * dy <= rr2) return true;
             }
+        }
+        return false;
+    }
+
+    /** 橡皮胶囊是否碰到文本对象的墨迹框（框外扩 r）。 */
+    private static boolean textTouched(Stroke s, float[] cx, float[] cy, int cn, float r) {
+        float[] b = new float[4];
+        textBox(s, b);
+        if (b[2] < b[0]) return false;
+        float l = b[0] - r, t = b[1] - r, rr = b[2] + r, bb = b[3] + r;
+        for (int k = 0; k < cn; k++) {
+            if (cx[k] >= l && cx[k] <= rr && cy[k] >= t && cy[k] <= bb) return true;
         }
         return false;
     }
@@ -1113,16 +1294,19 @@ public final class Ink {
             p.put(Math.round(s.pts[i * 3 + 2] * 1000f));
         }
         o.put("p", p);
+        if (s.type == TYPE_TEXT) o.put("x", s.text == null ? "" : s.text);
         return o;
     }
 
     public static Stroke strokeFromJson(JSONObject o) {
         Stroke s = new Stroke();
         s.id = o.optLong("i", newId());
-        s.type = o.optInt("t", 0) == 1 ? TYPE_HL : TYPE_PEN;
+        int tt = o.optInt("t", 0);
+        s.type = tt == 1 ? TYPE_HL : (tt == 2 ? TYPE_TEXT : TYPE_PEN);
         s.color = parseColor(o.optString("c", "#1f1e1b"));
         s.size = clampSize(o.optInt("s", 0));
         s.tp = o.optInt("tp", 0);
+        if (s.type == TYPE_TEXT) s.text = o.optString("x", "");
         JSONArray p = o.optJSONArray("p");
         if (p != null) {
             int triples = p.length() / 3;
