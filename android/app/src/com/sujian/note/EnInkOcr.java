@@ -353,8 +353,6 @@ final class EnInkOcr {
                 best = g;
                 bestMult = new float[]{mults[m], scale};
             }
-            // 已经是词表里的词且置信度高：不必再试其它尺度
-            if (g.done && g.conf >= 0.82f) break;
         }
         if (best == null || best.text.isEmpty()) return out;
         String text = best.text;
@@ -410,6 +408,7 @@ final class EnInkOcr {
                 if (k == 0) break;
                 String cs = tokenOf(k);
                 if (cs.isEmpty()) break;
+                if ("\u2423".equals(cs)) cs = " ";
                 sumLog += Math.log(Math.max(bestP, 1e-6f));
                 cnt++;
                 sb.append(cs);
@@ -511,7 +510,7 @@ final class EnInkOcr {
                         String cs = tokenOf(c);
                         if (cs.length() != 1) continue;
                         char ch = cs.charAt(0);
-                        if (ch == ' ') continue;
+                        if (ch == ' ' || ch == '\u2423') continue;
                         String cur = b.sb.toString();
                         boolean alpha = isLettersOnly(cur);
                         if (alpha) {
