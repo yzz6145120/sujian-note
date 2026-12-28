@@ -1296,6 +1296,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 }));
             }
         }
+        if (nv.selectionHasText()) {
+            selBar.addView(selDivider());
+            selBar.addView(selAction(R.drawable.ic_pen, "编辑文字", new Runnable() {
+                @Override
+                public void run() {
+                    nv.emitEditSelectedText();
+                }
+            }));
+        }
         selBar.addView(selDivider());
         selBar.addView(selAction(R.drawable.ic_copy, "复制", new Runnable() {
             @Override
@@ -2066,6 +2075,56 @@ public class MainActivity extends Activity implements NoteView.Listener {
         toast(msg);
     }
 
+    @Override
+    public void onEditText(long id, String text) {
+        if (!inEditor) return;
+        showEditTextDialog(id, text);
+    }
+
+    /** 编辑文本对象：双击文本对象或选区条「编辑文字」。改完原位更新；清空保存 = 删除（都可撤销）。 */
+    private void showEditTextDialog(final long id, String initial) {
+        if (nv == null) return;
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView title = text("编辑文字", 16f, Ui.TEXT_MAIN);
+        title.setTypeface(Ui.serifBold());
+        box.addView(title);
+        TextView hint = text("保存后原位更新；清空内容再保存会删除这段文字（都可撤销）", 11.5f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = Ui.dpi(this, 3f);
+        box.addView(hint, hlp);
+
+        final EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setText(initial == null ? "" : initial);
+        et.setSelection(et.getText().length());
+        et.setTextSize(15f);
+        et.setTextColor(Ui.TEXT_MAIN);
+        et.setHintTextColor(0xFF7D776C);
+        et.setHint("输入文字");
+        et.setInputType(InputType.TYPE_CLASS_TEXT);
+        et.setBackground(Ui.rrStroke(0x1FFFFFFF, 10f * d, 0x33FFFFFF, 1f * d));
+        et.setPadding(Ui.dpi(this, 12f), Ui.dpi(this, 9f), Ui.dpi(this, 12f), Ui.dpi(this, 9f));
+        LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        elp.topMargin = Ui.dpi(this, 12f);
+        box.addView(et, elp);
+
+        box.addView(dialogButtons(dl, "保存", new Runnable() {
+            @Override
+            public void run() {
+                String t = et.getText().toString().trim();
+                if (nv != null) nv.updateText(id, t);
+            }
+        }));
+        presentPanel(dl, box, 360f);
+        try {
+            dl.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        } catch (Throwable ignored) {
+        }
+        et.requestFocus();
+    }
+
     // =====================================================================
     //  沉浸 / 隐藏界面
     // =====================================================================
@@ -2343,7 +2402,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 再次单击当前已选中的工具键 → 在上方展开二级菜单：\n"
                 + "  画笔 = 颜色(5 色：黑红蓝绿黄 + 自定义调色) / 粗细 / 笔锋开关\n"
                 + "  荧光笔 = 颜色(5 色 + 自定义调色) / 粗细 · 橡皮 = 大小 / 局部·整笔擦除\n"
-                + "  选择 = 选区操作（复制/删除/改色/回到画笔）\n"
+                + "  选择 = 选区操作（编辑文字/复制/删除/改色/回到画笔）\n"
                 + "· 弹层打开时再点同一工具键、点空白处、按返回键或 Esc 关闭；点其他工具键直接切换并收起\n\n"
                 + "【橡皮】\n"
                 + "· 选中橡皮后，笔尖悬停处会显示圆形落点指示环（直径 = 实际擦除范围；整笔擦除为虚线环）\n"
@@ -2381,6 +2440,21 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 只识别普通笔迹（不看纸纹、不算荧光笔）；识别不出的行（画图、涂改）原样保留\n"
                 + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
                 + "· 公式中的 Δ / α / 上下标和潦草连笔容易认错，认不出时把字写大、写开一点再试\n\n"
+                + "【文字对象编辑 / 纯文字稿】\n"
+                + "· 选择模式下（或套索圈中后）双击文字对象 → 弹出输入框直接改字；改完原位更新，清空保存 = 删除，都可撤销\n"
+                + "· 选中文字后快捷条会出现「编辑文字」（与双击等效）；文字同样支持拖动、四角缩放、改色、复制、删除\n"
+                + "· 导出… →「纯文字稿 (.txt)」：只导出文字对象，按视觉行从上到下、行内从左到右拼好，写入 下载/素笺\n"
+                + "· 手写稿想变成文字稿：先「识别手写（Beta）」替换为楷体，再按需双击改错字，最后导出 .txt\n\n"
+                + "【停笔逐行美化（自动）】\n"
+                + "· 菜单 →「停笔逐行美化」开启后：每写完一行（最后一笔抬起算起）停约 1.3 秒，自动只识别这一行并原位替换为楷体\n"
+                + "· 只处理最新一笔所在的那一行（上下各约一个行高的范围），不会动别的行；认不出/在画图时静默保留手写\n"
+                + "· 每次替换单独一步撤销（撤销即恢复该行手写）；识别中又落笔会自动作废这次自动识别\n"
+                + "· 与菜单里的整页「识别手写（Beta）」共用同一套 PP-OCRv4 本地模型，全程不联网\n\n"
+                + "【图形规整】\n"
+                + "· 默认开启（画笔工具的二级菜单 / 菜单 → 粗细区可切「图形规整 · 开/关」）\n"
+                + "· 用普通画笔一笔画出的 直线 / 矩形 / 圆椭圆 / 三角形，停笔抬起的瞬间自动变成规整图形（粗细均匀）\n"
+                + "· 接近水平/垂直的直线会吸附成正横/正竖；矩形/圆/三角形规整后轻提示，直线静默变直；撤销即回到书写前\n"
+                + "· 只认一笔画完的闭合轮廓；荧光笔、连笔字、随手画的小钩、涂鸦不会被动\n\n"
                 + "【横竖屏】\n"
                 + "· 支持横屏与竖屏自动旋转（sensor），画布保持视口中心，适应视图模式下重新适配\n\n"
                 + "【隐藏界面】\n"
@@ -2865,6 +2939,17 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 slp.topMargin = Ui.dpi(this, 10f);
                 menuBox.addView(seg, slp);
+                LinearLayout snapSeg = segmented(new String[]{"图形规整 · 开", "图形规整 · 关"}, nv.isShapeSnap() ? 0 : 1, new IntCb() {
+                    @Override
+                    public void on(int idx) {
+                        nv.setShapeSnap(idx == 0);
+                        toast(idx == 0 ? "图形规整 · 开：直线 / 矩形 / 圆椭圆 / 三角形停笔自动变规整" : "图形规整 · 关");
+                        rebuildMenu();
+                    }
+                });
+                LinearLayout.LayoutParams snlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                snlp.topMargin = Ui.dpi(this, 6f);
+                menuBox.addView(snapSeg, snlp);
             }
         } else if (tool == TOOL_ERASER) {
             final int curSize = nv.getEraserSize();
@@ -3073,7 +3158,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 renameCurrent();
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_download, "导出…", "PNG / JPG / WebP / SVG / PDF / 无损 JSON · 整页画布", new Runnable() {
+        menuBox.addView(itemRow(R.drawable.ic_download, "导出…", "PNG / JPG / WebP / SVG / PDF / 无损 JSON / 纯文字稿 TXT", new Runnable() {
             @Override
             public void run() {
                 closeMenu(true);
@@ -3102,6 +3187,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 startOcr();
             }
         }));
+        final boolean autoOn = nv.isAutoBeautify();
+        menuBox.addView(itemRow(R.drawable.ic_ocr, "停笔逐行美化 " + (autoOn ? "· 开" : "· 关"),
+                autoOn ? "写完一行停 1 秒多 → 自动识别并替换成手写楷体 · 可撤销"
+                        : "点按开启：停笔后自动把刚写的一行替换成楷体文字 · 可撤销",
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        if (nv == null) return;
+                        nv.setAutoBeautify(!nv.isAutoBeautify());
+                        rebuildMenu();
+                    }
+                }));
         menuBox.addView(itemRow(R.drawable.ic_help, "手势与操作说明", null, new Runnable() {
             @Override
             public void run() {
@@ -3145,7 +3242,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.5.0 · 本地保存 · 不联网 · 手写识别替换为楷体", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.6.0 · 本地保存 · 不联网 · 手写识别 / 停笔美化 / 图形规整", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
@@ -3209,6 +3306,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
             toast("正在识别中，请稍候…");
             return;
         }
+        if (nv.isAutoBeautifyBusy()) {
+            toast("正在停笔逐行美化，请稍候…");
+            return;
+        }
+        nv.cancelAutoBeautify();
         if (nv.penStrokeCount() == 0) {
             toast("没有可识别的手写笔迹");
             return;
@@ -3336,14 +3438,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
         slp.bottomMargin = Ui.dpi(this, 8f);
         box.addView(sub, slp);
 
-        final String[] titles = {"PNG 图片", "JPG 图片", "WebP 图片", "SVG 矢量", "PDF 文档", "无损 JSON"};
+        final String[] titles = {"PNG 图片", "JPG 图片", "WebP 图片", "SVG 矢量", "PDF 文档", "无损 JSON", "纯文字稿 (.txt)"};
         final String[] descs = {
                 "无损位图 · 2× 分辨率 → 图片/素笺",
                 "有损压缩 · 体积更小 → 图片/素笺",
                 "高压缩比 · 体积最小 → 图片/素笺",
                 "矢量 · 任意放大不失真 → 下载/素笺",
                 mode == MODE_BATCH ? "合并为多页 PDF → 下载/素笺" : "A4 页面文档 · 可打印 → 下载/素笺",
-                "原始手稿 · 可重新导入 → 下载/素笺"
+                "原始手稿 · 可重新导入 → 下载/素笺",
+                "只导出识别/编辑后的文字 · 按行排序 → 下载/素笺"
         };
         for (int i = 0; i < Exporters.FMT_COUNT; i++) {
             final int fmt = i;
@@ -3390,6 +3493,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 "源文件 · 对方可导入继续编辑"
         };
         for (int i = 0; i < Exporters.FMT_COUNT; i++) {
+            if (i == Exporters.FMT_TXT) continue; // 分享不含纯文字稿
             final int fmt = i;
             box.addView(itemRow(R.drawable.ic_share, titles[i], descs[i], new Runnable() {
                 @Override
@@ -3422,6 +3526,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
         if (fmt == Exporters.FMT_JSON) {
             nv.flushSave();
             exportNotesLossless(Collections.singletonList(curId), true);
+            return;
+        }
+        if (fmt == Exporters.FMT_TXT) {
+            exportCurrentText();
             return;
         }
         final Bitmap bmp;
@@ -3572,6 +3680,10 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }
         if (fmt == Exporters.FMT_SVG) {
             exportNotesSvg(ids, single);
+            return;
+        }
+        if (fmt == Exporters.FMT_TXT) {
+            exportNotesText(ids, single);
             return;
         }
         final ArrayList<String> list = new ArrayList<>(ids);
@@ -3831,6 +3943,80 @@ public class MainActivity extends Activity implements NoteView.Listener {
             }
             return "导出失败：" + t.getClass().getSimpleName();
         }
+    }
+
+    // ---------- 纯文字稿导出（.txt） ----------
+    /** 当前手稿导出纯文字稿：只取文本对象（识别替换 / 手动编辑后的楷体文字），按视觉行排序。 */
+    private void exportCurrentText() {
+        if (nv == null) return;
+        final String text = nv.exportPlainText();
+        if (text == null || text.trim().isEmpty()) {
+            toast("没有可导出的文字：先用「识别手写」把笔迹替换成文字，或选中文字编辑后再导出");
+            return;
+        }
+        final String title = curTitle;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final String msg = writeTextFile(text, title);
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        toast(msg);
+                    }
+                });
+            }
+        }, "sujian-export-txt").start();
+    }
+
+    /** 手稿库单份 / 批量导出纯文字稿（每份一个 .txt，没有文字的手稿跳过）。 */
+    private void exportNotesText(final List<String> ids, final boolean single) {
+        final ArrayList<String> list = new ArrayList<>(ids);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int ok = 0, fail = 0;
+                String firstName = "手稿";
+                for (String id : list) {
+                    NoteStore.NoteData nd = store.read(id);
+                    String text = nd == null ? "" : Ink.plainText(nd.strokes);
+                    if (text.trim().isEmpty()) {
+                        fail++;
+                        continue;
+                    }
+                    String msg = writeTextFile(text, nd.title);
+                    if (msg != null && msg.startsWith("已导出")) {
+                        if (ok == 0) firstName = nd.title;
+                        ok++;
+                    } else {
+                        fail++;
+                    }
+                }
+                final int fok = ok, ffail = fail;
+                final String first = firstName;
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (fok <= 0) {
+                            toast("没有可导出的文字：先在手稿里「识别手写」替换成文字，再导出文字稿");
+                        } else if (single) {
+                            toast("已导出纯文字稿「" + first + "」→ 下载/素笺");
+                        } else {
+                            toast("已导出纯文字稿 " + fok + " 份 → 下载/素笺" + (ffail > 0 ? " · 跳过 " + ffail + " 份无文字" : ""));
+                        }
+                    }
+                });
+            }
+        }, "sujian-export-txt").start();
+    }
+
+    /** 写纯文字稿到 Download/素笺（UTF-8 + CRLF，Windows 记事本/微信都能正常打开）。返回提示文案。 */
+    private String writeTextFile(String text, String title) {
+        String body = text.replace("\r\n", "\n").replace("\r", "\n");
+        int lines = body.isEmpty() ? 0 : body.split("\n", -1).length;
+        byte[] data = (body.replace("\n", "\r\n") + "\r\n").getBytes(StandardCharsets.UTF_8);
+        if (!writeDownloadBytes(data, title, "txt", "text/plain")) return "导出失败：无法写入文字稿";
+        return "已导出纯文字稿 · " + lines + " 行 · " + body.length() + " 字 → 下载/素笺";
     }
 
     // =====================================================================

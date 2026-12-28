@@ -47,6 +47,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         void onViewChanged();
 
         void onToast(String msg);
+
+        /** 选择模式下双击文本对象 / 点选区条「编辑文字」：请界面弹出输入框修改。 */
+        void onEditText(long id, String text);
     }
 
     public static final int TOOL_PEN = 0;
@@ -88,6 +91,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean hudVisible = true;
     private int paperStyle = Ink.PAPER_RULED;
     private String paperColor = Ink.PAPER_DEFAULT;
+    private boolean shapeSnap = true;      // 停笔图形规整
+    private boolean autoBeautify = false;  // 停笔逐行美化（自动识别替换）
 
     // ---------- 相机（lock 保护） ----------
     private float vs, vtx, vty;
@@ -192,6 +197,19 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private float pinchStartVs, pinchStartDist, pinchFocusWx, pinchFocusWy, pinchMidSx, pinchMidSy;
     private boolean twoTapCand, twoTapCancelled;
     private long twoTapTime;
+
+    // 停笔逐行美化（自动 OCR 替换最新一行）
+    private static final long AUTO_BEAUTIFY_MS = 1300L;
+    private boolean autoRunning;
+    private int autoSeq;
+    private long lastInkStrokeId = -1;
+    private ExecutorService autoOcrExec;
+    private final Runnable autoBeautifyRunnable = new Runnable() {
+        @Override
+        public void run() {
+            onAutoBeautifyFire();
+        }
+    };
 
     // 保存
     private boolean unsaved;
@@ -1232,6 +1250,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     private void stylusDown(int toolType, float sx, float sy, float pRaw, long now) {
+        cancelAutoBeautifyLocked();
         if (penEraseMode) {
             // 橡皮工具下笔尖双击：直接回到画笔（不把第二下当作擦除）
             if (tool == TOOL_ERASER) {
@@ -1270,9 +1289,30 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 beginSelScaleLocked(handle, sx, sy);
                 return;
             }
+            float wxd = toWorldX(sx), wyd = toWorldY(sy);
             if (lastSelDownTime != 0 && now - lastSelDownTime < Ink.DBL_TAP_MS
                     && Ink.dist(sx, sy, lastSelDownSx, lastSelDownSy) < Ink.DBL_TAP_DP * density) {
                 lastSelDownTime = 0;
+                // 双击落在文本对象上 → 编辑文字；否则照旧回到画笔
+                final Ink.Stroke ts = textAtLocked(wxd, wyd);
+                if (ts != null && ts.text != null) {
+                    cancelSelInteractionLocked();
+                    final long tid = ts.id;
+                    final String ttxt = ts.text;
+                    toastLocked("双击文字 · 编辑");
+                    mainH.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (listener != null) listener.onEditText(tid, ttxt);
+                        }
+                    });
+                    hapticLocked(6);
+                    penDown = false;
+                    penPointerId = -1;
+                    dirty = true;
+                    lock.notifyAll();
+                    return;
+                }
                 cancelSelInteractionLocked();
                 setToolLocked(TOOL_PEN);
                 markUnsavedLocked();
@@ -1286,7 +1326,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             lastSelDownTime = now;
             lastSelDownSx = sx;
             lastSelDownSy = sy;
-            float wx = toWorldX(sx), wy = toWorldY(sy);
+            float wx = wxd, wy = wyd;
             if (!selIds.isEmpty() && insideSelBoxLocked(sx, sy)) {
                 selDragPending = true;
                 selDragActive = false;
@@ -1561,18 +1601,34 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (live != null) {
             if (live.n >= 1) {
                 cooldownUntil = now + Ink.CLOSE_COOLDOWN_MS;
+                // 图形规整：普通画笔笔画停笔时尝试拟合为直线 / 矩形 / 圆椭圆 / 三角形
+                if (shapeSnap && live.type == Ink.TYPE_PEN && tool == TOOL_PEN) {
+                    ShapeSnap.Snap snap = ShapeSnap.detect(live.pts, live.n);
+                    if (snap != null) {
+                        live.pts = snap.pts;
+                        live.n = snap.pts.length / 3;
+                        live.tp = Ink.TAPER_NONE;
+                        Ink.invalidate(live);
+                        if (snap.kind != ShapeSnap.KIND_LINE) {
+                            toastLocked("已规整为" + snap.label() + " · 可撤销");
+                        }
+                    }
+                }
                 pushHistoryLocked();
                 strokes.add(live);
+                lastInkStrokeId = (live.type == Ink.TYPE_PEN) ? live.id : -1;
                 layersDirty = true;
                 markUnsavedLocked();
                 scheduleSaveLocked();
                 notifyContentLocked();
+                scheduleAutoBeautifyLocked();
             }
             live = null;
         }
     }
 
     private void onCancel() {
+        cancelAutoBeautifyLocked();
         boolean wasTemp = btnTempErase || (penEraseMode && tool != TOOL_ERASER);
         btnTempErase = false;
         penEraseMode = false;
@@ -2112,6 +2168,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     private void applySnapshotLocked(String snap) {
+        cancelAutoBeautifyLocked();
         ArrayList<Ink.Stroke> restored = Ink.strokesFromJsonString(snap);
         strokes = restored;
         selIds.clear();
@@ -2196,6 +2253,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         d.eraserSize = eraserSize;
         d.powerSave = powerSave;
         d.hudVisible = hudVisible;
+        d.shapeSnap = shapeSnap;
+        d.autoBeautify = autoBeautify;
         d.paperStyle = paperStyle;
         d.paperColor = paperColor;
         d.vs = vs;
@@ -2227,6 +2286,16 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     public void shutdown() {
         flushSave();
+        mainH.removeCallbacks(autoBeautifyRunnable);
+        synchronized (lock) {
+            autoSeq++;
+            if (autoOcrExec != null) {
+                try {
+                    autoOcrExec.shutdownNow();
+                } catch (Exception ignored) {
+                }
+            }
+        }
         try {
             saveExec.shutdownNow();
         } catch (Exception ignored) {
@@ -2324,6 +2393,10 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             eraserSize = Ink.clampSize(n.eraserSize);
             powerSave = n.powerSave;
             hudVisible = n.hudVisible;
+            shapeSnap = n.shapeSnap;
+            autoBeautify = n.autoBeautify;
+            lastInkStrokeId = -1;
+            cancelAutoBeautifyLocked();
             paperStyle = Ink.clampPaperStyle(n.paperStyle);
             paperColor = Ink.normPaperColor(n.paperColor);
             if (n.vs > 0f && n.vs >= vsMin && n.vs <= vsMax) {
@@ -2678,6 +2751,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 toastLocked("画布已是空的");
                 return;
             }
+            cancelAutoBeautifyLocked();
             pushHistoryLocked();
             strokes.clear();
             selIds.clear();
@@ -2749,6 +2823,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         synchronized (lock) {
             cnt = selIds.size();
             if (cnt == 0) return;
+            cancelAutoBeautifyLocked();
             pushHistoryLocked();
             ArrayList<Ink.Stroke> keep = new ArrayList<>(strokes.size());
             for (Ink.Stroke s : strokes) {
@@ -3015,6 +3090,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
             if (removed == 0) return 0;
 
+            cancelAutoBeautifyLocked();
             pushHistoryLocked();
             // 2) 删掉旧的手写笔迹
             ArrayList<Ink.Stroke> kept = new ArrayList<>(strokes.size() + valid);
@@ -3042,6 +3118,300 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
         hapticLocked(8);
         return placed;
+    }
+
+    // ---------- 文本对象编辑 / 图形规整 / 停笔逐行美化 ----------
+
+    /** 找出世界坐标 (wx, wy) 命中的最上层文本对象（墨迹框外扩 8dp）；没有返回 null。需持有 lock。 */
+    private Ink.Stroke textAtLocked(float wx, float wy) {
+        float pad = 8f * density / Math.max(0.01f, vs);
+        float[] b = new float[4];
+        for (int i = strokes.size() - 1; i >= 0; i--) {
+            Ink.Stroke st = strokes.get(i);
+            if (st == null || st.type != Ink.TYPE_TEXT || st.text == null || st.text.isEmpty()) continue;
+            Ink.textBox(st, b);
+            if (wx >= b[0] - pad && wx <= b[2] + pad && wy >= b[1] - pad && wy <= b[3] + pad) return st;
+        }
+        return null;
+    }
+
+    /** 选区里有没有文本对象。 */
+    public boolean selectionHasText() {
+        synchronized (lock) {
+            for (Ink.Stroke st : strokes) {
+                if (st != null && selIds.contains(st.id) && st.type == Ink.TYPE_TEXT) return true;
+            }
+            return false;
+        }
+    }
+
+    /** 把选区里第一个文本对象交给界面弹编辑框（没有就忽略）。 */
+    public void emitEditSelectedText() {
+        final long id;
+        final String text;
+        synchronized (lock) {
+            Ink.Stroke hit = null;
+            for (Ink.Stroke st : strokes) {
+                if (st != null && selIds.contains(st.id) && st.type == Ink.TYPE_TEXT && st.text != null) {
+                    hit = st;
+                    break;
+                }
+            }
+            if (hit == null) return;
+            id = hit.id;
+            text = hit.text;
+        }
+        mainH.post(new Runnable() {
+            @Override
+            public void run() {
+                if (listener != null) listener.onEditText(id, text);
+            }
+        });
+    }
+
+    /** 修改指定文本对象的内容（空串 = 删除该对象）。可撤销；成功返回 true。 */
+    public boolean updateText(long id, String newText) {
+        boolean ok = false;
+        boolean removed = false;
+        synchronized (lock) {
+            int idx = -1;
+            for (int i = 0; i < strokes.size(); i++) {
+                Ink.Stroke st = strokes.get(i);
+                if (st != null && st.id == id && st.type == Ink.TYPE_TEXT) {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx < 0) return false;
+            String t = newText == null ? "" : newText.replace('\n', ' ').replace('\r', ' ').trim();
+            Ink.Stroke st = strokes.get(idx);
+            String old = st.text == null ? "" : st.text;
+            if (t.equals(old)) return true;
+            cancelAutoBeautifyLocked();
+            pushHistoryLocked();
+            if (t.isEmpty()) {
+                strokes.remove(idx);
+                selIds.remove(id);
+                removed = true;
+            } else {
+                Ink.setStrokeText(st, t);
+            }
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            notifyContentLocked();
+            dirty = true;
+            lock.notifyAll();
+            ok = true;
+        }
+        if (ok) {
+            hapticLocked(6);
+            toastLocked(removed ? "已删除文字 · 可撤销" : "已更新文字 · 可撤销");
+        }
+        return ok;
+    }
+
+    /** 纯文字稿：把全部文本对象按行整理成纯文本；没有文字返回空串。 */
+    public String exportPlainText() {
+        synchronized (lock) {
+            return Ink.plainText(strokes);
+        }
+    }
+
+    public boolean isShapeSnap() {
+        synchronized (lock) {
+            return shapeSnap;
+        }
+    }
+
+    public void setShapeSnap(boolean on) {
+        synchronized (lock) {
+            shapeSnap = on;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+        }
+    }
+
+    public boolean isAutoBeautify() {
+        synchronized (lock) {
+            return autoBeautify;
+        }
+    }
+
+    public void setAutoBeautify(boolean on) {
+        synchronized (lock) {
+            autoBeautify = on;
+            cancelAutoBeautifyLocked();
+            markUnsavedLocked();
+            scheduleSaveLocked();
+        }
+        toastLocked(on ? "停笔逐行美化已开启：写完一行停 1 秒多，自动替换为楷体" : "停笔逐行美化已关闭");
+    }
+
+    public boolean isAutoBeautifyBusy() {
+        synchronized (lock) {
+            return autoRunning;
+        }
+    }
+
+    /** 取消已排队的停笔美化（手动整页识别前调用，避免两边同时识别）。 */
+    public void cancelAutoBeautify() {
+        synchronized (lock) {
+            cancelAutoBeautifyLocked();
+        }
+    }
+
+    /** 取消排队并作废正在跑的自动识别结果。需持有 lock。 */
+    private void cancelAutoBeautifyLocked() {
+        mainH.removeCallbacks(autoBeautifyRunnable);
+        autoSeq++;
+    }
+
+    private void scheduleAutoBeautifyLocked() {
+        mainH.removeCallbacks(autoBeautifyRunnable);
+        autoSeq++;
+        if (!autoBeautify || lastInkStrokeId < 0) return;
+        mainH.postDelayed(autoBeautifyRunnable, AUTO_BEAUTIFY_MS);
+    }
+
+    private ExecutorService ensureAutoOcrExec() {
+        synchronized (lock) {
+            if (autoOcrExec == null) autoOcrExec = Executors.newSingleThreadExecutor();
+            return autoOcrExec;
+        }
+    }
+
+    /** 停笔计时到点：把最新一笔所在的「一行」渲染成墨迹位图，后台本地识别。 */
+    private void onAutoBeautifyFire() {
+        final OcrFrame frame;
+        final long seq;
+        synchronized (lock) {
+            if (!autoBeautify) return;
+            if (penDown) return;
+            if (autoRunning) {
+                mainH.postDelayed(autoBeautifyRunnable, 500L);
+                return;
+            }
+            seq = autoSeq;
+            Ink.Stroke anchor = null;
+            for (Ink.Stroke st : strokes) {
+                if (st != null && st.id == lastInkStrokeId) {
+                    anchor = st;
+                    break;
+                }
+            }
+            if (anchor == null || anchor.type != Ink.TYPE_PEN || anchor.n <= 0) return;
+            float[] ab = new float[4], sb = new float[4];
+            Ink.pointBBox(anchor, ab);
+            float acy = (ab[1] + ab[3]) * 0.5f;
+            float ah = Math.max(12f, ab[3] - ab[1]);
+            float band = Math.max(ah * 0.85f, 20f);
+            ArrayList<Ink.Stroke> cand = new ArrayList<>();
+            float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
+            for (Ink.Stroke st : strokes) {
+                if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
+                Ink.pointBBox(st, sb);
+                float cy = (sb[1] + sb[3]) * 0.5f;
+                if (cy < acy - band || cy > acy + band) continue;
+                cand.add(st);
+                if (sb[0] < x0) x0 = sb[0];
+                if (sb[1] < y0) y0 = sb[1];
+                if (sb[2] > x1) x1 = sb[2];
+                if (sb[3] > y1) y1 = sb[3];
+            }
+            if (cand.isEmpty()) return;
+            float pad = 16f;
+            frame = renderOcrInkForLocked(cand, x0 - pad, y0 - pad, x1 + pad, y1 + pad);
+            if (frame == null) return;
+            autoRunning = true;
+        }
+        try {
+            ensureAutoOcrExec().submit(new Runnable() {
+                @Override
+                public void run() {
+                    final HandwritingOcr.Result r = HandwritingOcr.recognize(ctx, frame.bmp);
+                    try {
+                        frame.bmp.recycle();
+                    } catch (Throwable ignored) {
+                    }
+                    mainH.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            finishAutoBeautify(frame, r, seq);
+                        }
+                    });
+                }
+            });
+        } catch (Throwable t) {
+            synchronized (lock) {
+                autoRunning = false;
+            }
+            try {
+                frame.bmp.recycle();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    /** 自动识别的结果回到主线程：内容没变才替换（复用 1.5.0 的整行替换逻辑）。 */
+    private void finishAutoBeautify(OcrFrame frame, HandwritingOcr.Result res, long seq) {
+        synchronized (lock) {
+            autoRunning = false;
+            if (!autoBeautify) return;
+            if (seq != autoSeq) return;
+            if (!res.ok) {
+                autoBeautify = false;
+                markUnsavedLocked();
+                scheduleSaveLocked();
+                toastLocked("停笔美化已自动关闭：" + res.error);
+                fireTool();
+                return;
+            }
+            if (res.lines <= 0) return;
+            int n = applyOcrText(frame, res);
+            if (n > 0) {
+                toastLocked("停笔美化 · " + n + " 行 → 楷体 · 可撤销");
+            }
+        }
+    }
+
+    /** 把指定的一批笔迹按给定世界矩形渲染成白底黑字墨迹位图（停笔逐行美化用）。需持有 lock。 */
+    private OcrFrame renderOcrInkForLocked(List<Ink.Stroke> only, float x0, float y0, float x1, float y1) {
+        float bw = Math.max(1f, x1 - x0), bh = Math.max(1f, y1 - y0);
+        float s = Math.min(2f * density, 2000f / Math.max(bw, bh));
+        if (!(s > 0f) || Float.isInfinite(s)) s = 1f;
+        int W = Math.max(1, Math.round(bw * s));
+        int H = Math.max(1, Math.round(bh * s));
+        if ((long) W * H > 9000000L) {
+            float f = (float) Math.sqrt(9000000.0 / ((double) W * H));
+            W = Math.max(1, Math.round(W * f));
+            H = Math.max(1, Math.round(H * f));
+            s *= f;
+        }
+        Bitmap bmp;
+        try {
+            bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+        } catch (Throwable t) {
+            return null;
+        }
+        Canvas c = new Canvas(bmp);
+        c.drawColor(Color.WHITE);
+        c.save();
+        c.scale(s, s);
+        c.translate(-x0, -y0);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(Paint.Style.FILL);
+        p.setColor(0xFF000000);
+        for (Ink.Stroke st : only) {
+            if (st != null && st.type == Ink.TYPE_PEN && st.n > 0) Ink.drawStroke(c, st, p);
+        }
+        c.restore();
+        OcrFrame f = new OcrFrame();
+        f.bmp = bmp;
+        f.x0 = x0;
+        f.y0 = y0;
+        f.scale = s;
+        return f;
     }
 
     // ---------- HUD 波形 ----------

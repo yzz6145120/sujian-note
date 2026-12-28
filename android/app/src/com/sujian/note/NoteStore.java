@@ -65,6 +65,10 @@ public final class NoteStore {
 
         public boolean powerSave = false;
         public boolean hudVisible = true;
+        /** 停笔后图形规整（直线/矩形/圆椭圆/三角形）。 */
+        public boolean shapeSnap = true;
+        /** 停笔逐行美化：写停后自动把该行手写替换为楷体文字。 */
+        public boolean autoBeautify = false;
 
         // 背景：0 点阵纸 / 1 横格线 / 2 空白 + 背景色（HEX）
         public int paperStyle = Ink.PAPER_RULED;
@@ -256,6 +260,8 @@ public final class NoteStore {
 
         o.put("powerSave", d.powerSave);
         o.put("hudVisible", d.hudVisible);
+        o.put("shapeSnap", d.shapeSnap);
+        o.put("autoBeautify", d.autoBeautify);
 
         JSONObject paper = new JSONObject();
         paper.put("style", Ink.clampPaperStyle(d.paperStyle));
@@ -300,6 +306,8 @@ public final class NoteStore {
         }
         d.powerSave = o.optBoolean("powerSave", false);
         d.hudVisible = o.optBoolean("hudVisible", true);
+        d.shapeSnap = o.optBoolean("shapeSnap", true);
+        d.autoBeautify = o.optBoolean("autoBeautify", false);
         JSONObject paper = o.optJSONObject("paper");
         if (paper != null) {
             d.paperStyle = Ink.clampPaperStyle(paper.optInt("style", Ink.PAPER_RULED));
@@ -449,6 +457,8 @@ public final class NoteStore {
         n.eraserSize = d.eraserSize;
         n.powerSave = d.powerSave;
         n.hudVisible = d.hudVisible;
+        n.shapeSnap = d.shapeSnap;
+        n.autoBeautify = d.autoBeautify;
         n.paperStyle = d.paperStyle;
         n.paperColor = d.paperColor;
         n.vs = d.vs;

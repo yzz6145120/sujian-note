@@ -15,6 +15,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
@@ -287,6 +289,73 @@ public final class Ink {
         s.pts = new float[]{dx, baseY, fs};
         s.n = 1;
         return s;
+    }
+
+    /** 修改文本对象内容（空串由调用方决定是否删除对象）；改完需 invalidate。 */
+    public static void setStrokeText(Stroke s, String text) {
+        if (s == null) return;
+        s.text = text == null ? "" : text;
+        invalidate(s);
+    }
+
+    private static boolean asciiAlnum(char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    /**
+     * 把全部文本对象（识别替换 / 手动编辑后的楷体文字）整理成纯文字稿：
+     * 按基线 y 分行（基线差 ≤ 0.55 字号视为同一行），行内按 x 从左到右拼接，行间用 \n 分隔。
+     * 中英文混排时，两个 ASCII 字母/数字相邻处补一个空格；没有文本对象返回空串。
+     */
+    public static String plainText(List<Stroke> strokes) {
+        if (strokes == null || strokes.isEmpty()) return "";
+        final ArrayList<Stroke> ts = new ArrayList<>();
+        for (Stroke s : strokes) {
+            if (s != null && s.type == TYPE_TEXT && s.text != null && !s.text.trim().isEmpty()
+                    && s.pts != null && s.n >= 1 && s.pts.length >= 3) ts.add(s);
+        }
+        if (ts.isEmpty()) return "";
+        Collections.sort(ts, new Comparator<Stroke>() {
+            @Override
+            public int compare(Stroke a, Stroke b) {
+                return Float.compare(a.pts[1], b.pts[1]);
+            }
+        });
+        StringBuilder out = new StringBuilder();
+        int i = 0;
+        while (i < ts.size()) {
+            Stroke first = ts.get(i);
+            float refY = first.pts[1];
+            float refFs = textSizeOf(first);
+            ArrayList<Stroke> line = new ArrayList<>();
+            int j = i;
+            while (j < ts.size()) {
+                Stroke s = ts.get(j);
+                float fs = Math.max(refFs, textSizeOf(s));
+                if (s.pts[1] - refY > fs * 0.55f) break;
+                line.add(s);
+                j++;
+            }
+            Collections.sort(line, new Comparator<Stroke>() {
+                @Override
+                public int compare(Stroke a, Stroke b) {
+                    return Float.compare(a.pts[0], b.pts[0]);
+                }
+            });
+            if (out.length() > 0) out.append('\n');
+            StringBuilder lb = new StringBuilder();
+            for (Stroke s : line) {
+                String t = s.text.trim();
+                if (t.isEmpty()) continue;
+                if (lb.length() > 0 && asciiAlnum(lb.charAt(lb.length() - 1)) && asciiAlnum(t.charAt(0))) {
+                    lb.append(' ');
+                }
+                lb.append(t);
+            }
+            out.append(lb);
+            i = j;
+        }
+        return out.toString();
     }
 
     // ---------- 颜色工具 ----------

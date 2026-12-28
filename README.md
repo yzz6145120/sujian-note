@@ -1,7 +1,7 @@
 # 素笺（Sujian）· OPPO Pad Mini 手写笔记
 
 本地优先、不联网的原生 Android 手写笔记 App（纯 Java，无 Gradle / AndroidX / Kotlin；唯一第三方运行时是 ONNX Runtime，只用于手写识别 Beta 在设备本地推理）。
-包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.5.0 · 权限只有 `VIBRATE`（无网络权限）。
+包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.6.0 · 权限只有 `VIBRATE`（无网络权限）。
 
 ## 功能一览
 
@@ -10,20 +10,24 @@
 - **画笔 / 荧光笔颜色**：各 5 个预设（黑 `#1f1e1b` / 红 `#c8432b` / 蓝 `#27486b` / 绿 `#4c8a52` / 黄 `#d9a521`；荧光笔为对应亮色）+ 「＋」自定义调色，调好的颜色作为第 6 个色块保存在对应笔上；旧手稿中的其他预设色自动迁移为自定义色。3 档粗细（新建手稿默认 **中号**）；压感变宽（`0.22 + 0.92·p^1.18`）；可选**笔锋**：压感驱动提按 + 非对称起收笔（起笔几乎保持压力宽度、仅轻收，收笔出锋，端部粗细随落/抬笔压力自适应，不再把两端对称夹细成纺锤形），变宽轮廓按弧长重采样（步长约 1.8 世界单位）使宽度过渡平滑。
 - **荧光笔**：独立离屏层 `MULTIPLY` 正片叠底，3 档宽（12/22/34），alpha 0.52。
 - **橡皮**：局部擦除（胶囊杀点拆段）与整笔擦除，3 档半径（6/11/18），连续擦除一步撤销；橡皮模式下笔尖悬停 / 擦除时显示圆形落点指示环（直径 = 实际擦除范围，整笔擦除为虚线环），按住侧键悬空同样显示；橡皮模式下笔尖双击回到画笔。
-- **选择**：套索圈选；闭合圈停住 520ms 自动切选择并圈中笔迹（若未停住就抬笔或移开笔尖，则不触发，**该笔照常保留**不丢笔）；拖动移动；**选区四角显示缩放手柄，拖动任意手柄以对角为锚点等比缩放**；工具面板 / 菜单另有「缩小 80% / 放大 125%」按钮；改色、复制（+22 偏移）、删除；笔尖双击回画笔。
+- **选择**：套索圈选；闭合圈停住 520ms 自动切选择并圈中笔迹（若未停住就抬笔或移开笔尖，则不触发，**该笔照常保留**不丢笔）；拖动移动；**选区四角显示缩放手柄，拖动任意手柄以对角为锚点等比缩放**；工具面板 / 菜单另有「缩小 80% / 放大 125%」按钮；改色、复制（+22 偏移）、删除；**选择模式下笔尖双击落在文本对象上 = 编辑文字，双击空白处仍照旧回画笔**；选区条在有文本对象被选中时多出「编辑文字」；笔尖双击回画笔。
+- **文本对象编辑**：识别替换或改字后的楷体文字可原位改内容——双击文字或选区条「编辑文字」弹出输入框（预填当前文字），保存即原位更新（字号/位置/颜色不变，过长时按框高自动适配）：内容清空再保存 = 删除这段文字；两者都算一步撤销；选区拖动 / 缩放 / 改色 / 复制 / 删除照旧；改完换行符会被替换为空格。
 - **顶部工具栏**：屏幕最上方 4 个工具键（画笔 / 荧光笔 / 橡皮 / 选择）。单击未选中的工具键直接切换；再次单击当前已选中的工具键，才在其下方展开二级菜单（颜色 / 粗细 / 笔锋 / 橡皮大小与模式 / 选区操作）。
 - **手写笔侧键（笔身按钮）**：按住侧键落笔 / 书写中途按下 = 临时橡皮（松开即停，不改工具栏；临时擦除期间工具坞橡皮图标同步高亮，松手恢复画笔；侧键 KeyEvent 抬起丢失时由悬停/触控按键态兜底释放，不会卡在橡皮）；悬空单击 = 画笔（或荧光笔）↔ 橡皮切换；悬空双击 = 画笔在红色（朱砂 `#c8432b`）与黑色（墨黑 `#1f1e1b`）之间切换（橡皮 / 选择下先切回画笔），荧光笔双击切换上一个荧光色。同时兼容 `MotionEvent` 的 `BUTTON_STYLUS_*`、Android 14+ 的 `KEYCODE_STYLUS_BUTTON_*` 与 OPPO Pencil 3 的按键 `KEY_F21`（Android 16+ `KEYCODE_F21 = 334`，并兼容 F22~F24）。
+- **图形规整**：画笔二级菜单「图形规整 · 开 / 关」（默认开，随手稿保存）。停笔时 `ShapeSnap.detect()` 纯几何判断这一笔是否手绘几何图形：**直线 / 矩形 / 椭圆 / 圆 / 三角形**——命中就把笔迹替换成规整点列（直线吸附到正横正竖并取均值；矩形按轴对齐外接框四角闭合；圆 / 椭圆 72 段闭合轮廓；三角形取三个顶点闭合），并弹「已规整为矩形 · 可撤销」；非直线还会去掉笔锋平滑宽度。不命中的笔迹（曲线、波浪、带内部笔画的图形、太小的）原样保留；关闭后不影响任何笔迹；撤销即回到落笔前。
+- **停笔逐行美化**：菜单「停笔逐行美化 · 开 / 关」（默认关，随手稿保存）。开启后写完一行**停笔约 1.3 秒**自动把这一行识别并替换成楷体文字：取最后落笔的那一笔为锚点，收集其外接框纵向 ±max(0.85×行高, 20) 内所有普通笔迹渲染成白底黑字位图（复用 `renderOcrInkForLocked`），交给 `HandwritingOcr` 本地识别，成功就复用 `applyOcrText` 原位替换（toast「停笔美化 · n 行 → 楷体 · 可撤销」）；识别推理中再次落笔会等当前识别结束 500ms 后再试；识别出错（模型缺失等）自动关闭开关并提示；手动「识别手写」前会先取消排队中的自动识别，两者不撞车；换工具 / 撤销 / 清空 / 删选区都会取消已排队任务。
 - **手势**：双指轻触撤销、手掌抑制、单指轻点在非选择模式无动作。
 - **历史**：快照式 50 步撤销 / 重做。
 - **手稿库**：`filesDir/notes/<id>.json`（v2 原子写 `.tmp` + sync + rename）、缩略图 PNG、新建 / 重命名 / 复制 / 删除、旧 prefs 数据迁移；支持批量管理（进入选择模式 / 长按卡片进入，多选、全选、批量导出（PNG / JPG / WebP / SVG / 合并 PDF / JSON）、批量复制、批量删除）。
 - **菜单**：右侧 294dp 玻璃面板整合全部设置与操作；**隐藏界面**沉浸书写（右缘小把手恢复）。
-- **导出**：编辑器菜单「导出…」、手稿卡片「导出…」、手稿库批量「导出…」统一进入格式面板，支持 6 种格式（`Exporters.java`），内容均为**整页画布**（编辑器：当前可见画布整页 ∪ 全部笔迹包围盒+40 留白；手稿库 / 批量：以笔迹为中心、至少铺满当前屏幕 dp 尺寸的整页纸张），含纸张底纹与背景色，无需存储权限：
+- **导出**：编辑器菜单「导出…」、手稿卡片「导出…」、手稿库批量「导出…」统一进入格式面板，支持 7 种格式（`Exporters.java`），内容均为**整页画布**（编辑器：当前可见画布整页 ∪ 全部笔迹包围盒+40 留白；手稿库 / 批量：以笔迹为中心、至少铺满当前屏幕 dp 尺寸的整页纸张），含纸张底纹与背景色，无需存储权限：
   - **PNG**：无损位图，2× 渲染、长边 ≤3600px、面积 ≤16MP → `Pictures/素笺/<标题>-yyyyMMdd-HHmmss.png`（`image/png`，MediaStore）；
   - **JPG**：有损压缩（质量 92），体积更小，适合聊天 / 打印 → `Pictures/素笺/*.jpg`（`image/jpeg`）；
   - **WebP**：高压缩比（质量 90，API 30+ `WEBP_LOSSY`，API 29 回退 `WEBP`）→ `Pictures/素笺/*.webp`（`image/webp`）；
   - **SVG 矢量**：每笔为变宽轮廓 path + 两端圆帽，纸色渐变底 + 点阵 / 横格线 pattern（或空白），荧光笔层 `mix-blend-mode:multiply` + `fill-opacity 0.52`（与画布渲染同序同几何，`Ink.halfWidths` 共用，任意放大不失真）→ `Download/素笺/<标题>-yyyyMMdd-HHmmss.svg`（`image/svg+xml`）；
   - **PDF 文档**：`android.graphics.pdf.PdfDocument` 生成，页面按画布比例适配 A4 长边（横图横页 / 竖图竖页、无白边；位图长边超过 2400px 先等比缩小以控制内存），单份导出即一页 → `Download/素笺/<标题>-yyyyMMdd-HHmmss.pdf`（`application/pdf`）；**手稿库多选批量 PDF 自动合并为一个多页 PDF**（空白手稿跳过，文件名为 `素笺手稿合集-<时间>.pdf`）；
   - **无损 JSON**：把原始手稿 JSON 原样写入 `Download/素笺/<标题>-yyyyMMdd-HHmmss.json`（`application/json`），保留全部点列、压感、笔色、粗细、工具、背景与视图设置，可在手稿库「导入」中单选 / 多选重新导入恢复（SAF，无需存储权限；兼容早期导出的 `.sujian` 文件）。
+  - **纯文字稿 TXT**：只导出文本对象（识别替换 / 手动编辑后的楷体文字），`Ink.plainText()` 按基线分行（基线差 ≤0.55×字号算同一行）、行内按 x 排序拼接、相邻 ASCII 字母/数字补空格、行间 `\n`；写盘为 UTF-8 + `\r\n` + 尾换行 → `Download/素笺/<标题>-yyyyMMdd-HHmmss.txt`（`text/plain`，Windows 记事本 / 微信都能正常打开）；当前手稿为空时 toast 提示先识别或编辑文字；批量导出每份一个 `.txt`、无文字的手稿跳过并汇总数量；不参与「分享到微信」。
 - **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON；分享内容为**整页画布**（含整张纸张背景与全部笔迹，不是截图或笔迹裁剪图）或对应源文件；分享文件直接以手稿标题命名（`<标题>.<扩展名>`，不加时间戳，`ShareProvider.query` 返回 `DISPLAY_NAME`/`SIZE`）；文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权，支持 `image/png` / `image/jpeg` / `image/webp` / `image/svg+xml` / `application/pdf` / `application/json`）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
 - **手写识别（Beta · 本地替换）**：菜单「识别手写（Beta）…」用设备本地模型离线识别当前手稿，**不联网、不用账号**，识别完**直接把每行手写替换成手写楷体文字**。流程：`NoteView.renderOcrInk()` 把普通笔迹画成白底黑字位图（不含荧光笔与纸纹，长边 ≤2000px，并带上位图↔世界坐标换算 `OcrFrame`）→ 行投影切行（按行高中位数合并小段，行距很窄时按谷底切开，过宽的行按空白处切段）→ 逐行裁成 48px 高 → ONNX Runtime 跑 PP-OCRv4 中文单行识别模型（`assets/ocr/ch_PP-OCRv4_rec.onnx`，词典 `ppocr_keys_v1.txt`）→ CTC 解码，整行平均置信度 < 0.75 的行视为画图/涂改噪声丢弃 → `NoteView.applyOcrText()` 把每行墨迹框换算回世界坐标，删掉中心落在行框里的普通笔迹，原位插入 `TYPE_TEXT` 文本对象（霞鹜文楷 Lite，`assets/fonts/LXGWWenKaiLite-Regular.ttf`，SIL OFL 1.1）。字号按行高贴合、超宽时最多缩到行宽的 108%，颜色取被替换笔迹的主色。整次替换算**一步撤销**（撤销即恢复手写）；识别不出的行（画图、涂改）原样保留；`renderOcrInk` 只画普通笔迹，已替换的文本不会被再次识别。文本对象支持选区拖动/缩放/改色/复制/删除、橡皮整行擦除、PNG/JPG/WebP/PDF 导出与 SVG 轮廓导出（`Paint.getTextPath` → `Path.approximate` 转 `<path>`，不依赖设备字体）。
 - **设备适配**：沉浸隐藏系统栏、挖孔全屏、`preferredDisplayModeId` 选最高刷新率（144Hz），省电模式切 60Hz 并关底纹 / 高光；横竖屏均自适应（顶栏标题限宽、工具弹层与右侧面板按屏宽收紧、弹层打开时暂隐 HUD 与选区条防遮挡）。
@@ -37,13 +41,14 @@ android/
   app/src/
     AndroidManifest.xml
     com/sujian/note/
-      Ink.java               笔迹模型、序列化、几何、渲染、缩略图
+      Ink.java               笔迹模型、序列化、几何、渲染、缩略图、纯文字稿提取（plainText）
+      ShapeSnap.java         图形规整：停笔时把直线/矩形/圆/椭圆/三角形拟合为规整点列（纯几何，无 Android 依赖）
       NoteStore.java         手稿库（list/read/write/delete/create/rename/缩略图/迁移）
       NoteView.java          SurfaceView + 渲染线程 + 相机 + 输入状态机 + 历史 + 保存 + HUD + 导出渲染
       MainActivity.java      窗口/刷新率、手稿库、编辑器外壳、整合菜单、对话框、导出、快捷键
       ColorPickerDialog.java 自定义取色对话框（RGB SeekBar + HEX 输入 + 5 色快选）
       SparkView.java         HUD 波形小控件
-      Exporters.java         导出格式（PNG/JPG/WebP/SVG/PDF/JSON）定义、位图编码、PDF 生成与多页合并
+      Exporters.java         导出格式（PNG/JPG/WebP/SVG/PDF/JSON/TXT）定义、位图编码、PDF 生成与多页合并
       HandwritingOcr.java    手写识别（Beta · 本地）：ONNX Runtime 推理、二值化与行切分（返回逐行文字+墨迹框）、CTC 解码与置信度过滤
       ShareProvider.java     只读 ContentProvider（cache/share 下的 PNG/JPG/WebP/SVG/PDF/JSON 临时分享给微信）
       Ui.java                dp / 圆角 / 玻璃材质 / 字体 / 图标 tint / 压力条
@@ -62,7 +67,7 @@ tools/
 
 ```bash
 bash android/build_apk.sh
-# 产物: android/build/sujian-1.5.0.apk
+# 产物: android/build/sujian-1.6.0.apk
 ```
 
 构建链为「零 Gradle」手工流水线，需要以下本地工具（均不入库）：
@@ -86,7 +91,7 @@ bash android/build_apk.sh
 ```bash
 ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自带 adb，不在 PATH
 "$ADB" devices                                            # 确认设备在线
-"$ADB" install -r android/build/sujian-1.5.0.apk
+"$ADB" install -r android/build/sujian-1.6.0.apk
 "$ADB" shell am start -n com.sujian.note/.MainActivity
 ```
 
@@ -104,12 +109,13 @@ ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自
 - **文本对象的通用行为**：`TYPE_TEXT` 作为 `Ink.Stroke` 的第三种类型（`t:2`，`x` 存文字，`p` 存 {锚点x, 基线y, 字号}），跟随手稿 JSON / 撤销快照保存；支持套索选中、拖动、四角缩放（字号同比放大缩小）、改色、复制、删除；橡皮碰到即整行擦除（可撤销）；缩略图、PNG/JPG/WebP/PDF 导出都走 `Ink.drawStroke` 直接 `drawText`；SVG 导出把整行取成字形轮廓（`Paint.getTextPath` + `Path.approximate`）写为 `<path>`，不依赖查看端字体。
 - **失败面板**：关闭 / 重试；错误文案中文（模型缺失、内存不足、推理异常等）。没识别出文字或没有可替换笔迹时只弹 toast。
 - **隐私**：整条链路无网络代码，Manifest 只剩 `VIBRATE` 一个权限；识别结果只存在手稿里，不写盘以外的地方。
-- **已知限制（Beta）**：按横向文本行切分，竖排、表格、大段画图/公式块分不开；行内字距极端稀疏或行距极端拥挤时可能切错；公式里的 Δ / α / 上下标、连笔草书容易认错（模型词典里没有 Δ 等符号）；字体 Lite 版只覆盖常用字，极生僻字可能显示为方框；只识别当前手稿，不批量。
+- **已知限制（Beta）**：按横向文本行切分，竖排、表格、大段画图/公式块分不开；行内字距极端稀疏或行距极端拥挤时可能切错；公式里的 Δ / α / 上下标、连笔草书容易认错（模型词典里没有 Δ 等符号）；字体 Lite 版只覆盖常用字，极生僻字可能显示为方框；只识别当前手稿，不批量。停笔逐行美化以最后落笔那一笔为锚点取横向一条带，同一横带里并排的其他手写也会一起参与识别（文本对象不算）；图形规整只认直线、轴对齐矩形、圆、椭圆、三角形，菱形 / 五边形 / 箭头等不认，会保留原笔迹。
 
 ## 数据格式（v2）
 
 `filesDir/notes/<id>.json`：
-`{v:2, id, title, updatedAt, strokes:[{i,t,c,s,tp,p:[x*100,y*100,p*1000,...]}], tool, pen:{color,custom,size,taper}, hl:{color,custom,size}, eraser:{whole,size}, powerSave, hudVisible, paper:{style,color}, view:{vs,vtx,vty,fitted}}`
+`{v:2, id, title, updatedAt, strokes:[{i,t,c,s,tp,p:[x*100,y*100,p*1000,...]}], tool, pen:{color,custom,size,taper}, hl:{color,custom,size}, eraser:{whole,size}, powerSave, hudVisible, shapeSnap, autoBeautify, paper:{style,color}, view:{vs,vtx,vty,fitted}}`
+（`shapeSnap` 缺省 true、`autoBeautify` 缺省 false，旧手稿自动兼容）
 缩略图：`filesDir/notes/<id>.png`（480×278，最大放大 2.2）。
 
 ## 关键参数
@@ -118,3 +124,5 @@ ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自
 笔宽 2.2/4.4/8.8 · 荧光 12/22/34 · 橡皮半径 6/11/18 · 点阵间距 28 世界单位 · 采样丢弃阈值 0.35dp · 压感平滑（加力 0.55 / 收力 0.38）· 笔锋：起笔 min(10%, 0.9·base+1.5)、收笔 min(26%, 2.2·base+5)、起笔下限 0.55+0.35·p0、收笔下限 0.15+0.35·p1 ·
 闭合圈：≥8 点、bbox ≥48dp、周长 ≥150dp、距起点 ≤26dp、静止 55ms 起环、HOLD 520ms、移开 >14dp 取消、冷却 120ms ·
 笔尖双击 <360ms / <28dp · 套索轻点 <6dp 且 <240ms · 单指平移 >5dp · 双指 >8dp · 双指轻触 <8dp / <380ms · 选区拖动 >3dp · 历史 50 步 · 保存防抖 280ms · 导出留白 40。
+图形规整（`ShapeSnap`）：最短 26 世界单位、去重距离 0.3、闭合判定首尾 ≤0.22·对角线+2 且长度 ≥2·对角线；直线偏差 ≤max(2.6, 0.028·长)、吸附阈值 5°、RDP 后 ≤2 顶点；矩形四边贴边 ≥88%、各边覆盖 ≥70%、四角都走到；椭圆归一化误差 ≤0.16 占 ≥90%、均值 ≤0.085、最大 ≤0.30、长短轴比 ≤2.4、差 ≤10% 判圆；三角形 RDP eps=max(3.2,0.055·对角线)、三边 ≥0.18·对角线、面积 ≥0.10·对角线²、各角 22°–140°；规整后统一平压 0.5、去笔锋。
+停笔逐行美化：停笔延迟 1300ms、锚点纵向带 ±max(0.85·行高, 20)、候选并集外扩 16、渲染缩放 min(2×density, 2000/长边) 且 ≤9MP、识别中每 500ms 重试。

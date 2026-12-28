@@ -31,3 +31,6 @@ tools/resize_shots.ps1
 
 # Python 缓存
 __pycache__/
+
+# 本地构建脚本
+.local/

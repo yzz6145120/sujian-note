@@ -22,7 +22,9 @@ public final class Exporters {
     public static final int FMT_SVG = 3;
     public static final int FMT_PDF = 4;
     public static final int FMT_JSON = 5;
-    public static final int FMT_COUNT = 6;
+    /** 纯文字稿（只导出识别替换 / 手动编辑后的文字，按行排序）。 */
+    public static final int FMT_TXT = 6;
+    public static final int FMT_COUNT = 7;
 
     public static final int QUALITY_JPG = 92;
     public static final int QUALITY_WEBP = 90;
@@ -49,6 +51,8 @@ public final class Exporters {
                 return "PDF";
             case FMT_JSON:
                 return "JSON";
+            case FMT_TXT:
+                return "TXT";
             default:
                 return "文件";
         }
@@ -68,6 +72,8 @@ public final class Exporters {
                 return "pdf";
             case FMT_JSON:
                 return "json";
+            case FMT_TXT:
+                return "txt";
             default:
                 return "bin";
         }
@@ -87,6 +93,8 @@ public final class Exporters {
                 return "application/pdf";
             case FMT_JSON:
                 return "application/json";
+            case FMT_TXT:
+                return "text/plain";
             default:
                 return "application/octet-stream";
         }
