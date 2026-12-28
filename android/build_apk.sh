@@ -19,7 +19,7 @@ APKSIG_JAR="$TOOLS/dl/apksig.jar"
 KS="$ROOT/android/keystore/sujian.p12"
 KS_PASS="sujian2026"
 KS_ALIAS="sujian"
-NAME="sujian-1.2.1"
+NAME="sujian-1.3.0"
 OUT="$BUILD/$NAME.apk"
 
 echo "==> 0/6 清理并准备目录"
@@ -36,7 +36,7 @@ echo "==> 2/6 aapt2 link"
     --java "$BUILD/gen" \
     "$BUILD/res.zip" \
     --min-sdk-version 29 --target-sdk-version 35 \
-    --version-code 121 --version-name 1.2.1 \
+    --version-code 130 --version-name 1.3.0 \
     --auto-add-overlay
 
 echo "==> 3/6 javac (source/target 8)"

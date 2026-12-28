@@ -1,7 +1,7 @@
 # 素笺（Sujian）· OPPO Pad Mini 手写笔记
 
 本地优先、零第三方依赖的原生 Android 手写笔记 App（纯 Java，无 Gradle / AndroidX / Kotlin）。
-包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.2.1 · 唯一权限 `VIBRATE`。
+包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.3.0 · 权限 `VIBRATE` + `INTERNET`（仅手写识别 Beta 用，不点识别就不联网）。
 
 ## 功能一览
 
@@ -25,6 +25,7 @@
   - **PDF 文档**：`android.graphics.pdf.PdfDocument` 生成，页面按画布比例适配 A4 长边（横图横页 / 竖图竖页、无白边；位图长边超过 2400px 先等比缩小以控制内存），单份导出即一页 → `Download/素笺/<标题>-yyyyMMdd-HHmmss.pdf`（`application/pdf`）；**手稿库多选批量 PDF 自动合并为一个多页 PDF**（空白手稿跳过，文件名为 `素笺手稿合集-<时间>.pdf`）；
   - **无损 JSON**：把原始手稿 JSON 原样写入 `Download/素笺/<标题>-yyyyMMdd-HHmmss.json`（`application/json`），保留全部点列、压感、笔色、粗细、工具、背景与视图设置，可在手稿库「导入」中单选 / 多选重新导入恢复（SAF，无需存储权限；兼容早期导出的 `.sujian` 文件）。
 - **分享到微信**：编辑器菜单 ⋯ 或手稿卡片菜单「分享到微信…」→ 选择格式：PNG / JPG / WebP / SVG / PDF / 无损 JSON；分享内容为**整页画布**（含整张纸张背景与全部笔迹，不是截图或笔迹裁剪图）或对应源文件；分享文件直接以手稿标题命名（`<标题>.<扩展名>`，不加时间戳，`ShareProvider.query` 返回 `DISPLAY_NAME`/`SIZE`）；文件暂存于 `cache/share`，经内置只读 `ShareProvider`（`content://com.sujian.note.share/…` + 临时读授权，支持 `image/png` / `image/jpeg` / `image/webp` / `image/svg+xml` / `application/pdf` / `application/json`）直发微信，未安装微信时退回系统分享选择器；无需额外存储权限。
+- **手写识别（Beta）**：菜单「识别手写（Beta）…」把当前手稿整页渲染为长边 ≤2048px 的 JPEG（质量 88），上传百度智能云「手写文字识别」接口（`HandwritingOcr.java`，`HttpURLConnection` + `org.json` + `android.util.Base64`，仍零第三方依赖），返回按行拼接的纯文本，可长按局部选中、一键复制全文。凭证（API Key / Secret Key）与 access_token（提前 60s 过期）只存本机 `SharedPreferences`「sujian_ocr」，换凭证即清 token；token 失效（110/111）自动刷新重试一次；错误码（17 额度用尽、18 QPS 超限、6 无权限、2162xx 尺寸、282810 质量低）转成中文提示，失败面板可「关闭 / 去设置 / 重试」。只有点识别时才联网，图片不落盘、不入库。
 - **设备适配**：沉浸隐藏系统栏、挖孔全屏、`preferredDisplayModeId` 选最高刷新率（144Hz），省电模式切 60Hz 并关底纹 / 高光；横竖屏均自适应（顶栏标题限宽、工具弹层与右侧面板按屏宽收紧、弹层打开时暂隐 HUD 与选区条防遮挡）。
 - **快捷键**：Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Ctrl+Y；P/H/E/V/S；1/2/4；[ ]；T；0；F；+/-；Esc。
 
@@ -43,9 +44,10 @@ android/
       ColorPickerDialog.java 自定义取色对话框（RGB SeekBar + HEX 输入 + 5 色快选）
       SparkView.java         HUD 波形小控件
       Exporters.java         导出格式（PNG/JPG/WebP/SVG/PDF/JSON）定义、位图编码、PDF 生成与多页合并
+      HandwritingOcr.java    手写识别（Beta）：百度手写 OCR 客户端、token 缓存、图片压缩、错误码中文化
       ShareProvider.java     只读 ContentProvider（cache/share 下的 PNG/JPG/WebP/SVG/PDF/JSON 临时分享给微信）
       Ui.java                dp / 圆角 / 玻璃材质 / 字体 / 图标 tint / 压力条
-    res/drawable/            20 个 24dp 线性矢量图标 + 自适应启动图标前景
+    res/drawable/            22 个 24dp 线性矢量图标 + 自适应启动图标前景
     res/mipmap-anydpi-v26/   自适应启动图标
     res/values/colors.xml
 tools/
@@ -58,7 +60,7 @@ tools/
 
 ```bash
 bash android/build_apk.sh
-# 产物: android/build/sujian-1.2.1.apk
+# 产物: android/build/sujian-1.3.0.apk
 ```
 
 构建链为「零 Gradle」手工流水线，需要以下本地工具（均不入库）：
@@ -81,9 +83,21 @@ bash android/build_apk.sh
 ```bash
 ADB="/c/Program Files/Oppo Connect/daemon/bin/adb.exe"   # 本机 OPPO 互联自带 adb，不在 PATH
 "$ADB" devices                                            # 确认设备在线
-"$ADB" install -r android/build/sujian-1.2.1.apk
+"$ADB" install -r android/build/sujian-1.3.0.apk
 "$ADB" shell am start -n com.sujian.note/.MainActivity
 ```
+
+## 手写识别（Beta）
+
+菜单 ⋯ →「识别手写（Beta）…」：把当前手稿整页渲染成图片，上传百度智能云 **手写文字识别**（`https://aip.baidubce.com/rest/2.0/ocr/v1/handwriting`）取回文字。
+
+- **首次使用**：弹出凭证面板，填百度智能云 → 文字识别 → 创建应用（勾选「手写文字识别」）得到的 `API Key` / `Secret Key`；只保存在本机 `SharedPreferences`（文件名 `sujian_ocr`），不上传。
+- **流程**：`nv.renderExport()` 出整页位图 → 等比缩到长边 ≤2048px → JPEG 质量 88 → base64 → `access_token` + 表单 POST；结果按行拼成文本，弹「识别结果 · Beta」面板（长按选中 / 复制全文）。
+- **token**：缓存 `access_token` 与过期时间，提前 60s 视为过期；接口返回 110/111 时强制刷新并重试一次；切换凭证时清空缓存。
+- **错误提示**：17 今日额度用完 / 18 请求过频 / 6 应用未勾选手写识别 / 2162xx 图片尺寸或格式 / 282810 图片质量低，其余带原始错误码与 `error_msg`；失败面板提供 关闭 / 去设置 / 重试。
+- **隐私与权限**：`INTERNET` 权限只服务这一功能，只有点「识别」才发一次请求，图片不落盘、不入库；不点识别时应用与之前一样完全离线。
+- **识别小贴士**：横格线 / 点阵纸底纹、荧光笔涂改会干扰识别，认不出时把背景切成「空白」（无底纹）再试；单页内容太多导致图片 >4MB 会被拦下提示。
+- **已知限制（Beta）**：手写字迹潦草、竖排、公式与上下标、中英混排标点可能出错；只识别当前手稿，不批量、不撤回写入画布（仅产出可复制文本）。
 
 ## 数据格式（v2）
 

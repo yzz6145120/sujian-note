@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.sujian.note"
-    android:versionCode="121"
-    android:versionName="1.2.1">
+    android:versionCode="130"
+    android:versionName="1.3.0">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
 
-    <!-- 素笺只需要触觉反馈；不联网、不读存储（导出走 MediaStore） -->
+    <!-- 素笺本身不读存储（导出走 MediaStore）；手写识别（Beta）只在用户点识别时上传当前页 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- 分享到微信需要可见微信包名（仅包可见性声明，不申请任何权限） -->
     <queries>

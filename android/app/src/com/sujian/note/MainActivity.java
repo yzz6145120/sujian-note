@@ -3,6 +3,7 @@ package com.sujian.note;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
@@ -2356,7 +2357,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 手写笔书写时，手掌与手指全部忽略\n\n"
                 + "【菜单 ⋯】\n"
                 + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 纸张·背景 / 缩放与适应 /\n"
-                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 识别手写（Beta）/ 清空 / 返回文件列表 / 隐藏界面\n\n"
                 + "【导出格式】\n"
                 + "· 菜单「导出…」、手稿卡片「导出…」或手稿库批量「导出…」选择格式：\n"
                 + "  PNG（无损位图）/ JPG（有损小体积）/ WebP（高压缩比）→ 图片/素笺\n"
@@ -2374,6 +2375,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 分享文件以手稿标题命名（如「我的笔记.png」），不加时间戳\n"
                 + "· 已安装微信时直接进入微信发送界面；未安装时弹出系统分享选择器\n"
                 + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
+                + "【手写识别（Beta）】\n"
+                + "· 菜单 ⋯ →「识别手写（Beta）…」：首次使用先填百度智能云 OCR 的 API Key / Secret Key（只存在本机）\n"
+                + "· 点识别时把当前页渲染成整页图片上传百度「手写文字识别」，返回文字可长按局部选中、一键复制全文\n"
+                + "· 只有点识别时才联网（INTERNET 权限仅用于这一功能），手稿与其余功能仍全部留在本机\n"
+                + "· 横格线 / 点阵纸底纹可能干扰识别，认不出时可把背景切成「空白」再试\n\n"
                 + "【横竖屏】\n"
                 + "· 支持横屏与竖屏自动旋转（sensor），画布保持视口中心，适应视图模式下重新适配\n\n"
                 + "【隐藏界面】\n"
@@ -3088,6 +3094,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 exportNotesLossless(Collections.singletonList(curId), true);
             }
         }));
+        menuBox.addView(itemRow(R.drawable.ic_ocr, "识别手写（Beta）…", "百度手写 OCR · 仅识别时上传当前页 · 凭证只存本机", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                startOcr();
+            }
+        }));
         menuBox.addView(itemRow(R.drawable.ic_help, "手势与操作说明", null, new Runnable() {
             @Override
             public void run() {
@@ -3131,7 +3144,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.2.1 · 本地保存 · 不联网", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.3.0 · 本地保存 · 手写识别（Beta）按需联网", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
@@ -3182,6 +3195,257 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toast("已重命名");
             }
         });
+    }
+
+    // ---------- 手写识别（Beta） ----------
+    /** 识别入口：没凭证先弹设置；有凭证就把当前页渲染成整页位图，后台线程上传识别。 */
+    private void startOcr() {
+        if (nv == null || nv.strokeCount() == 0) {
+            toast("画布为空，无法识别");
+            return;
+        }
+        if (!HandwritingOcr.hasCredentials(this)) {
+            showOcrSettings();
+            return;
+        }
+        final Bitmap bmp;
+        try {
+            bmp = nv.renderExport();
+        } catch (Throwable t) {
+            toast("识别失败：无法渲染当前页");
+            return;
+        }
+        if (bmp == null) {
+            toast("画布为空，无法识别");
+            return;
+        }
+        final String title = curTitle;
+        toast("正在识别手写…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final HandwritingOcr.Result r = HandwritingOcr.recognize(MainActivity.this, bmp);
+                try {
+                    bmp.recycle();
+                } catch (Throwable ignored) {
+                }
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (r.ok) showOcrResult(title, r.text);
+                        else showOcrError(r.error);
+                    }
+                });
+            }
+        }, "sujian-ocr").start();
+    }
+
+    /** 识别凭证设置面板（Beta）：API Key / Secret Key 只写本机 SharedPreferences。 */
+    private void showOcrSettings() {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text("识别手写（Beta）", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+
+        TextView desc = text("接百度智能云「手写文字识别」。点识别时把当前页渲染成图片上传，只此一次联网；凭证只保存在本机。\n"
+                + "获取：console.bce.baidu.com → 文字识别 → 创建应用（勾选「手写文字识别」）→ 复制 API Key 与 Secret Key。", 11.5f, Ui.TEXT_SUB);
+        desc.setLineSpacing(Ui.dp(this, 2f), 1f);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = Ui.dpi(this, 8f);
+        box.addView(desc, dlp);
+
+        final EditText ak = ocrField("API Key", HandwritingOcr.apiKey(this));
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.topMargin = Ui.dpi(this, 12f);
+        box.addView(ak, flp);
+        final EditText sk = ocrField("Secret Key", HandwritingOcr.secretKey(this));
+        LinearLayout.LayoutParams flp2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp2.topMargin = Ui.dpi(this, 8f);
+        box.addView(sk, flp2);
+
+        LinearLayout btns = ocrBtnRow();
+        TextView cancel = ocrPill("取消", false);
+        cancel.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideKb(v);
+                dl.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.rightMargin = Ui.dpi(this, 10f);
+        btns.addView(cancel, clp);
+        TextView save = ocrPill("保存并识别", true);
+        save.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideKb(v);
+                String a = ak.getText().toString().trim();
+                String s = sk.getText().toString().trim();
+                if (a.isEmpty() || s.isEmpty()) {
+                    toast("请先填写 API Key 和 Secret Key");
+                    return;
+                }
+                HandwritingOcr.setCredentials(MainActivity.this, a, s);
+                dl.dismiss();
+                startOcr();
+            }
+        });
+        btns.addView(save);
+        box.addView(btns);
+
+        presentPanel(dl, box, 360f);
+        try {
+            dl.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 识别结果面板：文字可长按选中，可一键复制全文。 */
+    private void showOcrResult(String title, final String text) {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text("识别结果 · Beta", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+
+        final boolean empty = text == null || text.trim().isEmpty();
+        int lines = empty ? 0 : text.split("\n").length;
+        String head = empty ? "没有识别出文字：换成「空白」背景或把字写大一点再试"
+                : "「" + safeName(title) + "」· " + lines + " 行 · 长按文字可局部选中";
+        TextView sub = text(head, 11f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams slp0 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp0.topMargin = Ui.dpi(this, 4f);
+        box.addView(sub, slp0);
+
+        if (!empty) {
+            ScrollView sv = new ScrollView(this);
+            TextView body = text(text, 13.5f, Ui.TEXT_MAIN);
+            body.setTextIsSelectable(true);
+            body.setLineSpacing(Ui.dp(this, 3f), 1f);
+            body.setPadding(Ui.dpi(this, 12f), Ui.dpi(this, 10f), Ui.dpi(this, 12f), Ui.dpi(this, 10f));
+            body.setBackground(Ui.rrStroke(0x1FFFFFFF, 12f * d, 0x33FFFFFF, 1f * d));
+            sv.addView(body, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dpi(this, 240f));
+            slp.topMargin = Ui.dpi(this, 10f);
+            box.addView(sv, slp);
+        }
+
+        LinearLayout btns = ocrBtnRow();
+        TextView close = ocrPill("关闭", false);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dl.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.rightMargin = Ui.dpi(this, 10f);
+        btns.addView(close, clp);
+        if (!empty) {
+            TextView copy = ocrPill("复制全文", true);
+            copy.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("素笺手写识别", text));
+                        toast("已复制到剪贴板");
+                    } catch (Throwable th) {
+                        toast("复制失败");
+                    }
+                    dl.dismiss();
+                }
+            });
+            btns.addView(copy);
+        }
+        box.addView(btns);
+        presentPanel(dl, box, 400f);
+    }
+
+    /** 识别失败面板：关闭 / 去设置 / 重试。 */
+    private void showOcrError(final String msg) {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text("识别失败", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+        TextView body = text(msg == null || msg.isEmpty() ? "未知错误" : msg, 12.5f, Ui.TEXT_SUB);
+        body.setLineSpacing(Ui.dp(this, 2f), 1f);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = Ui.dpi(this, 8f);
+        box.addView(body, blp);
+
+        LinearLayout btns = ocrBtnRow();
+        TextView close = ocrPill("关闭", false);
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dl.dismiss();
+            }
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.rightMargin = Ui.dpi(this, 10f);
+        btns.addView(close, clp);
+        TextView set = ocrPill("去设置", false);
+        set.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dl.dismiss();
+                showOcrSettings();
+            }
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.rightMargin = Ui.dpi(this, 10f);
+        btns.addView(set, slp);
+        TextView retry = ocrPill("重试", true);
+        retry.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dl.dismiss();
+                startOcr();
+            }
+        });
+        btns.addView(retry);
+        box.addView(btns);
+        presentPanel(dl, box, 360f);
+    }
+
+    private LinearLayout ocrBtnRow() {
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setGravity(Gravity.END);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = Ui.dpi(this, 14f);
+        btns.setLayoutParams(blp);
+        return btns;
+    }
+
+    private TextView ocrPill(String label, boolean primary) {
+        TextView b = text(label, 13f, primary ? Color.WHITE : 0xFFCFC9BD);
+        b.setTypeface(Ui.medium());
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(Ui.dpi(this, 18f), Ui.dpi(this, 9f), Ui.dpi(this, 18f), Ui.dpi(this, 9f));
+        b.setBackground(primary ? Ui.accent(this) : Ui.rrStroke(0x1FFFFFFF, 999f * d, 0x33FFFFFF, 1f * d));
+        return b;
+    }
+
+    private EditText ocrField(String hint, String value) {
+        EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setHint(hint);
+        et.setHintTextColor(0xFF7D776C);
+        et.setText(value == null ? "" : value);
+        et.setTextSize(13f);
+        et.setTextColor(Ui.TEXT_MAIN);
+        et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+        et.setBackground(Ui.rrStroke(0x1FFFFFFF, 10f * d, 0x33FFFFFF, 1f * d));
+        et.setPadding(Ui.dpi(this, 12f), Ui.dpi(this, 9f), Ui.dpi(this, 12f), Ui.dpi(this, 9f));
+        return et;
     }
 
     // ---------- 导出 / 分享格式选择 ----------
