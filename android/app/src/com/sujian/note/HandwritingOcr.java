@@ -358,8 +358,20 @@ public final class HandwritingOcr {
             r.note = "EN " + fmt2(er.conf) + (pp.raw.isEmpty() ? "" : " ← 位图 " + clip(pp.raw) + "@" + fmt2(pp.conf));
             return r;
         }
-        // 英文行两者都有结果：笔画模型置信度不差于位图结果（允许 0.10 差距）就采用
-        if (er.conf >= pp.conf - 0.10f) {
+        // 英文行两者都有结果：英文质量优先，其次比置信度
+        boolean ppGood = isGoodEnglish(pp.text);
+        boolean erGood = isGoodEnglish(er.text);
+        boolean take;
+        if (erGood != ppGood) {
+            // 一方是词表里的英文、另一方不是：认得像英文的那一方占优（允许 0.10 置信度差距）
+            take = erGood && er.conf >= pp.conf - 0.10f;
+        } else if (ppGood) {
+            // 双方都是能拼通的英文：笔画模型置信度明显更高才替换（避免把位图认对的词改成近似词）
+            take = er.conf >= pp.conf + 0.02f;
+        } else {
+            take = er.conf >= pp.conf;
+        }
+        if (take) {
             Rec r = new Rec();
             r.text = er.text;
             r.raw = er.text;
@@ -369,6 +381,32 @@ public final class HandwritingOcr {
             return r;
         }
         return pp;
+    }
+
+    /** 是否全是内置词表里的英文单词（空格分隔；含数字、符号、未知词或空串都算 false）。 */
+    private static boolean isGoodEnglish(String s) {
+        if (s == null || s.isEmpty() || !SpellFix.dictReady()) return false;
+        int n = s.length();
+        boolean any = false;
+        int i = 0;
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == ' ') {
+                i++;
+                continue;
+            }
+            int j = i;
+            while (j < n) {
+                char ch = s.charAt(j);
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) j++;
+                else break;
+            }
+            if (j == i) return false;
+            if (!SpellFix.isKnownWord(s.substring(i, j).toLowerCase(java.util.Locale.ROOT))) return false;
+            any = true;
+            i = j;
+        }
+        return any;
     }
 
     private static Result runOcr(Context ctx, Bitmap ink, long t0, Params p, float[][] strokesPx) throws Exception {
