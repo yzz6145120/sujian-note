@@ -62,6 +62,8 @@ final class EnInkOcr {
     private static OrtSession dec;
     private static String[] dict;
     private static boolean warming;
+    /** 最近一次引擎加载 / 识别失败的简短原因（给 HUD 诊断用，空串 = 无错）。 */
+    private static volatile String lastError = "";
 
     private EnInkOcr() {
     }
@@ -99,7 +101,8 @@ final class EnInkOcr {
             public void run() {
                 try {
                     ensureEngine(app);
-                } catch (Throwable ignored) {
+                } catch (Throwable t) {
+                    lastError = shortErr(t);
                 } finally {
                     synchronized (LOCK) {
                         warming = false;
@@ -212,6 +215,7 @@ final class EnInkOcr {
         if (ctx == null || strokes == null || strokes.length == 0 || box == null) return out;
         try {
             ensureEngine(ctx);
+            lastError = "";
             // 1) 取落在本行框内的笔画（按笔画包围盒中心判定，外扩 0.30 行高）
             int bw = box[2] - box[0] + 1, bh = box[3] - box[1] + 1;
             if (bw < 4 || bh < 4) return out;
@@ -307,8 +311,18 @@ final class EnInkOcr {
             return out;
         } catch (Throwable t) {
             out.text = "";
+            lastError = shortErr(t);
             return out;
         }
+    }
+
+    static String lastError() {
+        return lastError == null ? "" : lastError;
+    }
+
+    private static String shortErr(Throwable t) {
+        String m = t.getClass().getSimpleName() + (t.getMessage() == null ? "" : ": " + t.getMessage());
+        return m.length() > 60 ? m.substring(0, 60) : m;
     }
 
     // ---------- 词识别 ----------

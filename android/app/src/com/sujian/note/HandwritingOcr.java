@@ -332,7 +332,12 @@ public final class HandwritingOcr {
     /** 英文行：笔画序列模型重认后与位图结果择优（中文行、纯数字/符号行不动）。 */
     private static Rec mergeEn(Context ctx, Rec pp, int[] box, float[][] strokesPx) {
         EnInkOcr.LineResult er = EnInkOcr.recognizeLine(ctx, strokesPx, box);
-        if (er == null || er.text.isEmpty() || er.conf < EnInkOcr.MIN_CONF) return pp;
+        if (er == null || er.text.isEmpty() || er.conf < EnInkOcr.MIN_CONF) {
+            String why = (er == null || er.text.isEmpty())
+                    ? ("失败 " + EnInkOcr.lastError()) : ("低 " + fmt2(er.conf) + " " + clip(er.text));
+            pp.note = (pp.note == null || pp.note.isEmpty()) ? ("EN " + why) : (pp.note + " · EN " + why);
+            return pp;
+        }
         if (pp.has()) {
             // 位图结果已经含中文：不替换
             if (hasCjk(pp.text)) return pp;
@@ -380,6 +385,8 @@ public final class HandwritingOcr {
             r.note = "EN " + fmt2(er.conf) + " · 位图 " + clip(pp.text) + " " + fmt2(pp.conf);
             return r;
         }
+        pp.note = (pp.note == null || pp.note.isEmpty() ? "" : pp.note + " · ")
+                + "EN未采用 " + fmt2(er.conf) + " " + clip(er.text);
         return pp;
     }
 
@@ -453,10 +460,9 @@ public final class HandwritingOcr {
                 int[] b = lines.get(i);
                 if (hasCjk(recs[i].text) || hasCjk(recs[i].raw)) continue;
                 Rec merged = mergeEn(ctx, recs[i], b, strokesPx);
-                if (merged != recs[i]) {
-                    recs[i] = merged;
-                    trace.set(i, traceOf(i + 1, recs[i]));
-                }
+                recs[i] = merged;
+                // 即使保留位图结果（同一对象被写入 EN 诊断 note），也要刷新这一行的过程描述
+                trace.set(i, traceOf(i + 1, recs[i]));
             }
         }
 
