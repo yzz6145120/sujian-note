@@ -2,6 +2,7 @@ package com.sujian.note;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 
 import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
@@ -44,6 +45,7 @@ public final class HandwritingOcr {
     private static OrtEnvironment env;
     private static OrtSession session;
     private static String[] dict;
+    private static boolean warming;
 
     private HandwritingOcr() {
     }
@@ -109,6 +111,32 @@ public final class HandwritingOcr {
         } catch (Throwable t) {
             return Result.fail("本地识别出错：" + brief(t), System.currentTimeMillis() - t0);
         }
+    }
+
+    /** 后台预热：提前把模型和 ONNX 会话加载好，第一次停笔美化不用再等模型加载。 */
+    public static void warmUp(final Context ctx) {
+        if (ctx == null) return;
+        if (isReady()) return;
+        final Context app = ctx.getApplicationContext();
+        synchronized (INIT_LOCK) {
+            if (session != null || warming) return;
+            warming = true;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ensureEngine(app);
+                } catch (Throwable ignored) {
+                } finally {
+                    synchronized (INIT_LOCK) {
+                        warming = false;
+                    }
+                }
+            }
+        }, "sujian-ocr-warmup");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** 引擎是否已经加载好（模型在内存中）。 */
@@ -190,13 +218,13 @@ public final class HandwritingOcr {
         // 1) 二值化：亮度 < INK_THRESHOLD 记为墨迹，同时统计行投影
         byte[] mask = new byte[W * H];
         int[] rowInk = new int[H];
-        int[] row = new int[W];
+        int[] pix = new int[W * H];
+        ink.getPixels(pix, 0, W, 0, 0, W, H);
         for (int y = 0; y < H; y++) {
-            ink.getPixels(row, 0, W, 0, y, W, 1);
             int base = y * W;
             int cnt = 0;
             for (int x = 0; x < W; x++) {
-                int c = row[x];
+                int c = pix[base + x];
                 int lum = (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 151 + (c & 255) * 28) >> 8;
                 if (lum < INK_THRESHOLD) {
                     mask[base + x] = 1;
@@ -205,54 +233,127 @@ public final class HandwritingOcr {
             }
             rowInk[y] = cnt;
         }
+        pix = null;
 
         // 2) 行投影 → 文本行
         List<int[]> lines = splitLines(mask, rowInk, W, H);
         if (lines.isEmpty()) return Result.ok("", null, System.currentTimeMillis() - t0);
 
         // 3) 逐行裁剪 → 缩放 → 推理 → CTC 解码
+        final int m = lines.size();
+        Rec[] recs = new Rec[m];
+        for (int i = 0; i < m; i++) {
+            int[] b = lines.get(i);
+            recs[i] = recBoxes(ink, b[0], b[1], b[2], b[3], mask, W, H);
+        }
+
+        // 4) 「二」「三」「王」「言」这类由多条平行横画组成的字，行投影会把每条横切成独立的矮行，
+        //    单把一横缩到 48 高拿去识别一定认不出。这里把连续「没认出、且横向明显重叠」的行拼回
+        //    一个字（优先拼最长的一段）再识别一遍；拼出来还不认就放弃，保留手写原样。
         StringBuilder out = new StringBuilder();
         List<Line> recognized = new ArrayList<>();
-        for (int i = 0; i < lines.size(); i++) {
-            int[] b = lines.get(i);
-            int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
-            List<int[]> chunks = splitWide(x0, y0, x1, y1, mask, W, H);
-            StringBuilder lineText = new StringBuilder();
-            int chars = 0;
-            for (int j = 0; j < chunks.size(); j++) {
-                int[] c = chunks.get(j);
-                String s = recBox(ink, c[0], c[1], c[2], c[3]);
-                if (s != null && s.length() > 0) {
-                    lineText.append(s);
-                    chars += s.length();
+        boolean[] used = new boolean[m];
+        for (int i = 0; i < m; i++) {
+            if (used[i]) continue;
+            if (!recs[i].text.isEmpty()) {
+                used[i] = true;
+                addLine(out, recognized, recs[i].text, tightBox(lines.get(i), mask, W, H));
+                continue;
+            }
+            int k = i;
+            while (k + 1 < m && !used[k + 1] && recs[k + 1].text.isEmpty()
+                    && overlapX(lines.get(k), lines.get(k + 1)) >= 0.45f) {
+                k++;
+            }
+            boolean done = false;
+            for (int j = k; j >= i + 1 && !done; j--) {
+                int[] tb = tightBox(unionBox(lines, i, j), mask, W, H);
+                Rec r = recBoxes(ink, tb[0], tb[1], tb[2], tb[3], mask, W, H);
+                if (!r.text.isEmpty()) {
+                    for (int t = i; t <= j; t++) used[t] = true;
+                    addLine(out, recognized, r.text, tb);
+                    done = true;
                 }
             }
-            String line = lineText.toString().trim();
-            if (chars == 0 || line.isEmpty()) continue;
-            // 紧贴墨迹的包围盒（splitLines 给的框含 0.28 行高的留白，这里用 mask 收回真实墨迹范围）
-            int tx0 = x1, ty0 = y1, tx1 = x0, ty1 = y0;
-            for (int yy = y0; yy <= y1; yy++) {
-                int base = yy * W;
-                for (int xx = x0; xx <= x1; xx++) {
-                    if (mask[base + xx] != 0) {
-                        if (xx < tx0) tx0 = xx;
-                        if (xx > tx1) tx1 = xx;
-                        if (yy < ty0) ty0 = yy;
-                        if (yy > ty1) ty1 = yy;
-                    }
-                }
-            }
-            if (tx1 < tx0 || ty1 < ty0) {
-                tx0 = x0;
-                ty0 = y0;
-                tx1 = x1;
-                ty1 = y1;
-            }
-            if (out.length() > 0) out.append('\n');
-            out.append(line);
-            recognized.add(new Line(line, tx0, ty0, tx1, ty1));
+            if (!done) used[i] = true;
         }
         return Result.ok(out.toString(), recognized, System.currentTimeMillis() - t0);
+    }
+
+    private static void addLine(StringBuilder out, List<Line> recognized, String text, int[] box) {
+        if (out.length() > 0) out.append('\n');
+        out.append(text);
+        recognized.add(new Line(text, box[0], box[1], box[2], box[3]));
+    }
+
+    /** 两行框在水平方向的重叠比例（重叠宽 / 较窄一行的宽）。 */
+    private static float overlapX(int[] a, int[] b) {
+        int l = Math.max(a[0], b[0]), r = Math.min(a[2], b[2]);
+        int ov = r - l + 1;
+        if (ov <= 0) return 0f;
+        int wa = a[2] - a[0] + 1, wb = b[2] - b[0] + 1;
+        return ov / (float) Math.max(1, Math.min(wa, wb));
+    }
+
+    private static int[] unionBox(List<int[]> lines, int from, int to) {
+        int[] b = lines.get(from);
+        int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
+        for (int i = from + 1; i <= to; i++) {
+            int[] c = lines.get(i);
+            if (c[0] < x0) x0 = c[0];
+            if (c[1] < y0) y0 = c[1];
+            if (c[2] > x1) x1 = c[2];
+            if (c[3] > y1) y1 = c[3];
+        }
+        return new int[]{x0, y0, x1, y1};
+    }
+
+    /** 收窄到该框内的真实墨迹范围（行框本身含 0.28 行高的留白；框里没墨迹则原样返回）。 */
+    private static int[] tightBox(int[] b, byte[] mask, int W, int H) {
+        int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
+        int tx0 = x1, ty0 = y1, tx1 = x0, ty1 = y0;
+        for (int yy = y0; yy <= y1; yy++) {
+            int base = yy * W;
+            for (int xx = x0; xx <= x1; xx++) {
+                if (mask[base + xx] != 0) {
+                    if (xx < tx0) tx0 = xx;
+                    if (xx > tx1) tx1 = xx;
+                    if (yy < ty0) ty0 = yy;
+                    if (yy > ty1) ty1 = yy;
+                }
+            }
+        }
+        if (tx1 < tx0 || ty1 < ty0) return new int[]{x0, y0, x1, y1};
+        return new int[]{tx0, ty0, tx1, ty1};
+    }
+
+    /** 单次识别结果的文字与平均置信度（文字为空表示没认出或置信度不足）。 */
+    private static final class Rec {
+        final String text;
+        final float conf;
+
+        Rec(String text, float conf) {
+            this.text = text == null ? "" : text;
+            this.conf = conf;
+        }
+    }
+
+    /** 识别一个行框：过宽时先切段，逐段 recBox 后拼接。 */
+    private static Rec recBoxes(Bitmap ink, int x0, int y0, int x1, int y1, byte[] mask, int W, int H) throws Exception {
+        List<int[]> chunks = splitWide(x0, y0, x1, y1, mask, W, H);
+        StringBuilder sb = new StringBuilder();
+        float confSum = 0f;
+        int confN = 0;
+        for (int j = 0; j < chunks.size(); j++) {
+            int[] c = chunks.get(j);
+            Rec r = recBox(ink, c[0], c[1], c[2], c[3]);
+            confSum += r.conf;
+            confN++;
+            if (!r.text.isEmpty()) sb.append(r.text);
+        }
+        String t = sb.toString().trim();
+        float conf = confN > 0 ? confSum / confN : 0f;
+        return new Rec(t, conf);
     }
 
     /** 行投影切行：连续有墨迹的行合成一段，按字典顺序合并被「点、短横」切开的小段，偏高的段再按谷底切开。 */
@@ -406,13 +507,37 @@ public final class HandwritingOcr {
         return out;
     }
 
-    /** 识别单个行框：裁剪 → 缩到 48 高 → 归一化 → 推理 → CTC 解码。空串表示没认出（或置信度过低）。 */
-    private static String recBox(Bitmap ink, int x0, int y0, int x1, int y1) throws Exception {
+    /**
+     * 识别单个行框：紧贴墨迹裁剪 → 缩到 48 高 → 推理 → CTC 解码。
+     * 紧贴裁剪认不出时（置信度不足 / 空串），四周补一圈白边（约 0.22 倍字高）再识别一次：
+     * 「三」这类几条横组成的字紧贴裁剪时四周一点留白都没有，模型几乎必然认不出；补白后置信度 0.9+。
+     */
+    private static Rec recBox(Bitmap ink, int x0, int y0, int x1, int y1) throws Exception {
+        Rec r = recCrop(ink, x0, y0, x1, y1, 0);
+        if (!r.text.isEmpty()) return r;
+        int pad = Math.max(4, Math.round((y1 - y0 + 1) * 0.22f));
+        Rec r2 = recCrop(ink, x0, y0, x1, y1, pad);
+        if (!r2.text.isEmpty()) return r2;
+        return r2.conf > r.conf ? r2 : r;
+    }
+
+    /** 裁剪行框（pad > 0 时四周加白边）→ 缩到 48 高 → 归一化 → 推理 → CTC 解码。 */
+    private static Rec recCrop(Bitmap ink, int x0, int y0, int x1, int y1, int pad) throws Exception {
         int w = x1 - x0 + 1, h = y1 - y0 + 1;
         Bitmap crop = null;
         Bitmap scaled = null;
         try {
             crop = Bitmap.createBitmap(ink, x0, y0, w, h);
+            if (pad > 0) {
+                Bitmap bg = Bitmap.createBitmap(w + pad * 2, h + pad * 2, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(bg);
+                c.drawColor(0xFFFFFFFF);
+                c.drawBitmap(crop, pad, pad, null);
+                crop.recycle();
+                crop = bg;
+                w = crop.getWidth();
+                h = crop.getHeight();
+            }
             int W = Math.round(REC_H * (float) w / h);
             if (W < 16) W = 16;
             W = Math.min(MAX_TENSOR_W, (W + 7) / 8 * 8);
@@ -434,7 +559,7 @@ public final class HandwritingOcr {
             try (OnnxTensor tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape);
                  OrtSession.Result res = session.run(Collections.singletonMap(INPUT_NAME, tensor))) {
                 float[][][] out = (float[][][]) res.get(0).getValue();
-                if (out == null || out.length == 0) return "";
+                if (out == null || out.length == 0) return new Rec("", 0f);
                 float[][] seq = out[0];
                 StringBuilder sb = new StringBuilder();
                 int prev = -1;
@@ -460,10 +585,11 @@ public final class HandwritingOcr {
                     }
                     prev = best;
                 }
-                if (probCnt == 0) return "";
+                if (probCnt == 0) return new Rec("", 0f);
                 float avg = (float) (probSum / probCnt);
-                if (avg < MIN_LINE_CONF) return "";
-                return sb.toString();
+                String text = sb.toString();
+                if (avg < MIN_LINE_CONF) return new Rec("", avg);
+                return new Rec(text, avg);
             }
         } finally {
             if (scaled != null && scaled != crop) {

@@ -90,7 +90,6 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
     // 模式
     private boolean inEditor = false;
-    private boolean ocrBusy = false;
     private boolean hiddenMode = false;
     private boolean menuOpen = false;
     private boolean hiddenToastShown = false;
@@ -2416,7 +2415,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 手写笔书写时，手掌与手指全部忽略\n\n"
                 + "【菜单 ⋯】\n"
                 + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 纸张·背景 / 缩放与适应 /\n"
-                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 识别手写（Beta）/ 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 停笔逐行美化 / 清空 / 返回文件列表 / 隐藏界面\n\n"
                 + "【导出格式】\n"
                 + "· 菜单「导出…」、手稿卡片「导出…」或手稿库批量「导出…」选择格式：\n"
                 + "  PNG（无损位图）/ JPG（有损小体积）/ WebP（高压缩比）→ 图片/素笺\n"
@@ -2434,22 +2433,20 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 分享文件以手稿标题命名（如「我的笔记.png」），不加时间戳\n"
                 + "· 已安装微信时直接进入微信发送界面；未安装时弹出系统分享选择器\n"
                 + "· 导出文件暂存于应用缓存并通过临时授权共享，不额外申请存储权限\n\n"
-                + "【手写识别（Beta · 本地）】\n"
-                + "· 菜单 ⋯ →「识别手写（Beta）…」：用设备本地的 PP-OCRv4 模型离线识别当前页，不联网、不登录、模型随安装包自带\n"
-                + "· 识别完直接把认出的每行手写擦掉、原位换成手写楷体（霞鹜文楷）印刷文字；整次替换算一步撤销，撤销即恢复手写\n"
-                + "· 只识别普通笔迹（不看纸纹、不算荧光笔）；识别不出的行（画图、涂改）原样保留\n"
-                + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
-                + "· 公式中的 Δ / α / 上下标和潦草连笔容易认错，认不出时把字写大、写开一点再试\n\n"
                 + "【文字对象编辑 / 纯文字稿】\n"
                 + "· 选择模式下（或套索圈中后）双击文字对象 → 弹出输入框直接改字；改完原位更新，清空保存 = 删除，都可撤销\n"
                 + "· 选中文字后快捷条会出现「编辑文字」（与双击等效）；文字同样支持拖动、四角缩放、改色、复制、删除\n"
                 + "· 导出… →「纯文字稿 (.txt)」：只导出文字对象，按视觉行从上到下、行内从左到右拼好，写入 下载/素笺\n"
-                + "· 手写稿想变成文字稿：先「识别手写（Beta）」替换为楷体，再按需双击改错字，最后导出 .txt\n\n"
-                + "【停笔逐行美化（自动）】\n"
-                + "· 菜单 →「停笔逐行美化」开启后：每写完一行（最后一笔抬起算起）停约 1.3 秒，自动只识别这一行并原位替换为楷体\n"
-                + "· 只处理最新一笔所在的那一行（上下各约一个行高的范围），不会动别的行；认不出/在画图时静默保留手写\n"
+                + "· 手写稿想变成文字稿：先开菜单里的「停笔逐行美化」把手写逐行替换为楷体，再按需双击改错字，最后导出 .txt\n\n"
+                + "【停笔逐行美化（自动 · 本地识别）】\n"
+                + "· 菜单 →「停笔逐行美化」开启后：每写完一行（最后一笔抬起算起）停约 1 秒，自动识别这一行并原位替换为手写楷体（霞鹜文楷）\n"
+                + "· 引擎是设备本地的 PP-OCRv4 模型，离线识别、不联网、不登录、模型随安装包自带；只认普通笔迹（不看纸纹、不算荧光笔）\n"
+                + "· 取「最新一笔」为锚点，按一整行手写的高度（并参考旁边已识别楷体字的高度）上下取带，同一个字的各笔一起识别；在已识别的字后面接着写也会自动触发\n"
+                + "· 在已识别文字后面接着写：新字直接接在原有文字后面（或有空隙时单独成段），但沿用那一行的字号与基线，不会大小不一、不会上下浮动\n"
+                + "· 只替换墨迹框盖住最新一笔的那一行，不会动别的行；认不出 / 在画图时静默保留手写，不弹错误\n"
                 + "· 每次替换单独一步撤销（撤销即恢复该行手写）；识别中又落笔会自动作废这次自动识别\n"
-                + "· 与菜单里的整页「识别手写（Beta）」共用同一套 PP-OCRv4 本地模型，全程不联网\n\n"
+                + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
+                + "· 公式中的 Δ / α / 上下标和潦草连笔容易认错，认不出时把字写大、写开一点再试\n\n"
                 + "【图形规整】\n"
                 + "· 默认开启（画笔工具的二级菜单 / 菜单 → 粗细区可切「图形规整 · 开/关」）\n"
                 + "· 用普通画笔一笔画出的 直线 / 矩形 / 圆椭圆 / 三角形，停笔抬起的瞬间自动变成规整图形（粗细均匀）\n"
@@ -3180,16 +3177,9 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 exportNotesLossless(Collections.singletonList(curId), true);
             }
         }));
-        menuBox.addView(itemRow(R.drawable.ic_ocr, "识别手写（Beta）…", "本地识别 · 识别后直接替换为手写楷体文字 · 可撤销", new Runnable() {
-            @Override
-            public void run() {
-                closeMenu(true);
-                startOcr();
-            }
-        }));
         final boolean autoOn = nv.isAutoBeautify();
         menuBox.addView(itemRow(R.drawable.ic_ocr, "停笔逐行美化 " + (autoOn ? "· 开" : "· 关"),
-                autoOn ? "写完一行停 1 秒多 → 自动识别并替换成手写楷体 · 可撤销"
+                autoOn ? "写完一行停约 1 秒 → 自动识别并替换成手写楷体 · 可撤销"
                         : "点按开启：停笔后自动把刚写的一行替换成楷体文字 · 可撤销",
                 new Runnable() {
                     @Override
@@ -3242,7 +3232,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.6.0 · 本地保存 · 不联网 · 手写识别 / 停笔美化 / 图形规整", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.6.3 · 本地保存 · 不联网 · 停笔美化 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
@@ -3293,130 +3283,6 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toast("已重命名");
             }
         });
-    }
-
-    // ---------- 手写识别（Beta · 本地） ----------
-    /** 识别入口：渲染白底黑字墨迹位图 → 设备本地推理；识别完直接把笔迹替换成手写楷体文字（可撤销）。 */
-    private void startOcr() {
-        if (nv == null || nv.strokeCount() == 0) {
-            toast("画布为空，无法识别");
-            return;
-        }
-        if (ocrBusy) {
-            toast("正在识别中，请稍候…");
-            return;
-        }
-        if (nv.isAutoBeautifyBusy()) {
-            toast("正在停笔逐行美化，请稍候…");
-            return;
-        }
-        nv.cancelAutoBeautify();
-        if (nv.penStrokeCount() == 0) {
-            toast("没有可识别的手写笔迹");
-            return;
-        }
-        final NoteView.OcrFrame frame;
-        try {
-            frame = nv.renderOcrInk();
-        } catch (Throwable t) {
-            toast("识别失败：无法渲染当前页");
-            return;
-        }
-        if (frame == null || frame.bmp == null) {
-            toast("画布为空，无法识别");
-            return;
-        }
-        ocrBusy = true;
-        toast("正在本地识别手写，请稍候…");
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                final HandwritingOcr.Result r = HandwritingOcr.recognize(MainActivity.this, frame.bmp);
-                try {
-                    frame.bmp.recycle();
-                } catch (Throwable ignored) {
-                }
-                ui.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        ocrBusy = false;
-                        if (!r.ok) {
-                            showOcrError(r.error);
-                            return;
-                        }
-                        if (r.lines == 0) {
-                            toast("没有识别出文字：把字写大一点、一行别写太长再试");
-                            return;
-                        }
-                        int n = nv == null ? 0 : nv.applyOcrText(frame, r);
-                        if (n <= 0) {
-                            toast("识别到 " + r.lines + " 行，但没找到可替换的手写区域");
-                            return;
-                        }
-                        long ms = r.ms;
-                        String cost = ms < 1000 ? ms + " ms" : String.format(java.util.Locale.US, "%.1f s", ms / 1000f);
-                        toast("已把 " + n + " 行手写替换为楷体文字 · " + cost + " · 可撤销");
-                    }
-                });
-            }
-        }, "sujian-ocr").start();
-    }
-
-    /** 识别失败面板：关闭 / 重试。 */
-    private void showOcrError(final String msg) {
-        final Dialog dl = new Dialog(this);
-        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout box = panelBox();
-        TextView t = text("识别失败", 16f, Ui.TEXT_MAIN);
-        t.setTypeface(Ui.serifBold());
-        box.addView(t);
-        TextView body = text(msg == null || msg.isEmpty() ? "未知错误" : msg, 12.5f, Ui.TEXT_SUB);
-        body.setLineSpacing(Ui.dp(this, 2f), 1f);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = Ui.dpi(this, 8f);
-        box.addView(body, blp);
-
-        LinearLayout btns = ocrBtnRow();
-        TextView close = ocrPill("关闭", false);
-        close.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                dl.dismiss();
-            }
-        });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        clp.rightMargin = Ui.dpi(this, 10f);
-        btns.addView(close, clp);
-        TextView retry = ocrPill("重试", true);
-        retry.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                dl.dismiss();
-                startOcr();
-            }
-        });
-        btns.addView(retry);
-        box.addView(btns);
-        presentPanel(dl, box, 360f);
-    }
-
-    private LinearLayout ocrBtnRow() {
-        LinearLayout btns = new LinearLayout(this);
-        btns.setOrientation(LinearLayout.HORIZONTAL);
-        btns.setGravity(Gravity.END);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.topMargin = Ui.dpi(this, 14f);
-        btns.setLayoutParams(blp);
-        return btns;
-    }
-
-    private TextView ocrPill(String label, boolean primary) {
-        TextView b = text(label, 13f, primary ? Color.WHITE : 0xFFCFC9BD);
-        b.setTypeface(Ui.medium());
-        b.setGravity(Gravity.CENTER);
-        b.setPadding(Ui.dpi(this, 18f), Ui.dpi(this, 9f), Ui.dpi(this, 18f), Ui.dpi(this, 9f));
-        b.setBackground(primary ? Ui.accent(this) : Ui.rrStroke(0x1FFFFFFF, 999f * d, 0x33FFFFFF, 1f * d));
-        return b;
     }
 
     // ---------- 导出 / 分享格式选择 ----------
@@ -3951,7 +3817,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         if (nv == null) return;
         final String text = nv.exportPlainText();
         if (text == null || text.trim().isEmpty()) {
-            toast("没有可导出的文字：先用「识别手写」把笔迹替换成文字，或选中文字编辑后再导出");
+            toast("没有可导出的文字：先在菜单打开「停笔逐行美化」把笔迹替换成文字，或选中文字编辑后再导出");
             return;
         }
         final String title = curTitle;
@@ -3998,7 +3864,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     @Override
                     public void run() {
                         if (fok <= 0) {
-                            toast("没有可导出的文字：先在手稿里「识别手写」替换成文字，再导出文字稿");
+                            toast("没有可导出的文字：先在手稿里打开「停笔逐行美化」替换成文字，再导出文字稿");
                         } else if (single) {
                             toast("已导出纯文字稿「" + first + "」→ 下载/素笺");
                         } else {

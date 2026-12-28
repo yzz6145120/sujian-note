@@ -199,7 +199,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private long twoTapTime;
 
     // 停笔逐行美化（自动 OCR 替换最新一行）
-    private static final long AUTO_BEAUTIFY_MS = 1300L;
+    private static final long AUTO_BEAUTIFY_MS = 900L;
     private boolean autoRunning;
     private int autoSeq;
     private long lastInkStrokeId = -1;
@@ -283,6 +283,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         this.vsMin = Ink.ZOOM_MIN * density;
         this.vsMax = Ink.ZOOM_MAX * density;
         Ink.initTextFont(ctx); // 手写楷体（识别替换用），尽早加载
+        HandwritingOcr.warmUp(ctx); // 后台预热本地识别引擎，第一次停笔美化不用等模型加载
         this.holder = getHolder();
         this.holder.addCallback(this);
         this.saveExec = Executors.newSingleThreadExecutor(r -> {
@@ -2963,82 +2964,27 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     /**
-     * 本地 OCR 专用墨迹位图：白底黑字、无纸纹、只画普通笔迹（荧光笔不算），长边 ≤ 2000px。
-     * 与导出位图分离，保证「空白 / 点阵 / 横格」三种背景识别效果一致。无笔迹返回 null。
-     */
-    public OcrFrame renderOcrInk() {
-        synchronized (lock) {
-            if (strokes.isEmpty()) return null;
-            float[] bb = Ink.contentBBox(strokes);
-            if (bb == null) return null;
-            float pad = Ink.EXPORT_PAD;
-            float x0 = bb[0] - pad, y0 = bb[1] - pad, x1 = bb[2] + pad, y1 = bb[3] + pad;
-            float bw = Math.max(1f, x1 - x0), bh = Math.max(1f, y1 - y0);
-            float s = Math.min(2f * density, 2000f / Math.max(bw, bh));
-            if (!(s > 0f) || Float.isInfinite(s)) s = 1f;
-            int W = Math.max(1, Math.round(bw * s));
-            int H = Math.max(1, Math.round(bh * s));
-            if ((long) W * H > 9000000L) {
-                float f = (float) Math.sqrt(9000000.0 / ((double) W * H));
-                W = Math.max(1, Math.round(W * f));
-                H = Math.max(1, Math.round(H * f));
-                s *= f;
-            }
-            Bitmap bmp;
-            try {
-                bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
-            } catch (Throwable t) {
-                return null;
-            }
-            Canvas c = new Canvas(bmp);
-            c.drawColor(Color.WHITE);
-            c.save();
-            c.scale(s, s);
-            c.translate(-x0, -y0);
-            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(0xFF000000);
-            for (Ink.Stroke st : strokes) {
-                if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
-                Ink.drawStroke(c, st, p);
-            }
-            c.restore();
-            OcrFrame f = new OcrFrame();
-            f.bmp = bmp;
-            f.x0 = x0;
-            f.y0 = y0;
-            f.scale = s;
-            return f;
-        }
-    }
-
-    /** 画布上还能识别手写的普通笔迹数（文本对象不算）。 */
-    public int penStrokeCount() {
-        synchronized (lock) {
-            int c = 0;
-            for (Ink.Stroke st : strokes) {
-                if (st != null && st.type == Ink.TYPE_PEN && st.n > 0) c++;
-            }
-            return c;
-        }
-    }
-
-    /**
      * 识别完成后直接替代：删掉每行识别区域里的手写笔迹，原位换成手写楷体文本对象（TYPE_TEXT）。
      * 整次替换算一步撤销（撤销即恢复手写）；返回替换的行数。
      */
     public int applyOcrText(OcrFrame frame, HandwritingOcr.Result res) {
-        if (frame == null || res == null || !res.ok || res.lineList == null || res.lineList.isEmpty()) return 0;
+        if (res == null || !res.ok) return 0;
+        return applyOcrList(frame, res.lineList);
+    }
+
+    /** 只替换给定的这几行识别结果（停笔美化按锚点行过滤后调用）。 */
+    private int applyOcrList(OcrFrame frame, List<HandwritingOcr.Line> lineList) {
+        if (frame == null || lineList == null || lineList.isEmpty()) return 0;
         int placed;
         synchronized (lock) {
             if (strokes.isEmpty() || frame.scale <= 0f) return 0;
             Ink.initTextFont(ctx);
-            final int n = res.lineList.size();
+            final int n = lineList.size();
             float[] lx0 = new float[n], ly0 = new float[n], lx1 = new float[n], ly1 = new float[n];
             String[] ltext = new String[n];
             int valid = 0;
             for (int i = 0; i < n; i++) {
-                HandwritingOcr.Line ln = res.lineList.get(i);
+                HandwritingOcr.Line ln = lineList.get(i);
                 if (ln == null || ln.text == null) continue;
                 String txt = ln.text.trim();
                 if (txt.isEmpty()) continue;
@@ -3098,10 +3044,20 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 if (!kill[i]) kept.add(strokes.get(i));
             }
             strokes = kept;
-            // 3) 原位放入手写楷体文本（每个识别行一个文本对象）
+            // 3) 原位放入手写楷体文本（每个识别行一个文本对象）；
+            //    若这行紧挨着页面上已有的楷体文本（同一行、左右相邻），就并入已有对象：
+            //    沿用它的字号和基线，文字接在末尾 / 开头，后面接着写时字号一致、不会上下浮动。
             for (int k = 0; k < valid; k++) {
+                if (mergeIntoTextLocked(lx0[k], ly0[k], lx1[k], ly1[k], ltext[k])) continue;
                 int color = lineColors[k] >= 0 ? (0xFF000000 | lineColors[k]) : Ink.parseColor(Ink.PEN_COLORS[0]);
-                Ink.Stroke t = Ink.makeTextStroke(ltext[k], lx0[k], ly0[k], lx1[k] - lx0[k], ly1[k] - ly0[k], color);
+                Ink.Stroke rowRef = sameRowTextLocked(lx0[k], ly0[k], lx1[k], ly1[k]);
+                Ink.Stroke t;
+                if (rowRef != null) {
+                    // 同一行已有楷体文字（只是隔得远一些没并入）：沿用它的字号和基线，写多少段都一样大、在同一行
+                    t = Ink.makeTextStrokeAligned(ltext[k], lx0[k], rowRef.pts[1], Ink.textSizeOf(rowRef), color);
+                } else {
+                    t = Ink.makeTextStroke(ltext[k], lx0[k], ly0[k], lx1[k] - lx0[k], ly1[k] - ly0[k], color);
+                }
                 strokes.add(t);
             }
             placed = valid;
@@ -3118,6 +3074,105 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
         hapticLocked(8);
         return placed;
+    }
+
+    /** 两个框的纵向中心差是否算「同一行」：按较高的一方算容差，避免把上下相邻行错当成同一行。 */
+    private static boolean sameRowY(float tcy, float th, float ncy, float nh) {
+        float ref = Math.max(th, nh);
+        return Math.abs(tcy - ncy) <= ref * 0.65f;
+    }
+
+    /**
+     * 找出「同一行」里离新文字最近的已有楷体文本对象；没有返回 null。需持有 lock。
+     * 只用于沿用字号与基线（不并入），所以水平方向不限距离。
+     */
+    private Ink.Stroke sameRowTextLocked(float nx0, float ny0, float nx1, float ny1) {
+        float ncy = (ny0 + ny1) * 0.5f;
+        float nh = Math.max(1f, ny1 - ny0);
+        Ink.Stroke best = null;
+        float bestDy = Float.MAX_VALUE;
+        float bestGap = Float.MAX_VALUE;
+        float[] tb = new float[4];
+        for (int i = 0; i < strokes.size(); i++) {
+            Ink.Stroke te = strokes.get(i);
+            if (te == null || te.type != Ink.TYPE_TEXT || te.text == null || te.text.trim().isEmpty()) continue;
+            if (te.pts == null || te.n < 1 || te.pts.length < 3) continue;
+            Ink.textBox(te, tb);
+            float th = tb[3] - tb[1];
+            if (!(th > 2f) || !(tb[2] > tb[0])) continue;
+            float tcy = (tb[1] + tb[3]) * 0.5f;
+            if (!sameRowY(tcy, th, ncy, nh)) continue;
+            float gap;
+            if (nx0 >= tb[2]) gap = nx0 - tb[2];
+            else if (tb[0] >= nx1) gap = tb[0] - nx1;
+            else gap = 0f;
+            float dy = Math.abs(tcy - ncy);
+            if (dy < bestDy - 0.01f || (Math.abs(dy - bestDy) <= 0.01f && gap < bestGap)) {
+                best = te;
+                bestDy = dy;
+                bestGap = gap;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * 把刚识别出的一段文字并入「同一行、左右相邻」的已有楷体文本对象，沿用它的字号与基线。
+     * 返回 true 表示已并入（调用方不再新建文本对象）。需持有 lock。
+     */
+    private boolean mergeIntoTextLocked(float nx0, float ny0, float nx1, float ny1, String txt) {
+        if (txt == null || txt.isEmpty()) return false;
+        float ncy = (ny0 + ny1) * 0.5f;
+        float nh = Math.max(1f, ny1 - ny0);
+        Ink.Stroke best = null;
+        boolean bestRight = true;
+        float bestGap = Float.MAX_VALUE;
+        float[] tb = new float[4];
+        for (int i = 0; i < strokes.size(); i++) {
+            Ink.Stroke te = strokes.get(i);
+            if (te == null || te.type != Ink.TYPE_TEXT || te.text == null || te.text.trim().isEmpty()) continue;
+            if (te.pts == null || te.n < 1 || te.pts.length < 3) continue;
+            Ink.textBox(te, tb);
+            float th = tb[3] - tb[1];
+            if (!(th > 2f) || !(tb[2] > tb[0])) continue;
+            float tcy = (tb[1] + tb[3]) * 0.5f;
+            if (!sameRowY(tcy, th, ncy, nh)) continue;
+            float ref = Math.max(th, nh);
+            float gapR = nx0 - tb[2];                           // 新文字在已有文字右边
+            float gapL = tb[0] - nx1;                           // 新文字在左边
+            // 接着写时常常会留一点空隙（甚至半个字的空）；上限放宽到约 2.2 倍字高，
+            // 超过这个距离就当另起一段（仍需沿用同一行的字号基线，见 sameRowTextLocked）。
+            float maxGap = ref * 2.2f;
+            float tol = ref * 0.65f;                            // 允许略微压边重叠
+            boolean right;
+            float gap;
+            if (gapR >= -tol && gapR <= maxGap && gapR <= gapL) {
+                right = true;
+                gap = Math.max(0f, gapR);
+            } else if (gapL >= -tol && gapL <= maxGap) {
+                right = false;
+                gap = Math.max(0f, gapL);
+            } else {
+                continue;
+            }
+            if (gap < bestGap) {
+                bestGap = gap;
+                best = te;
+                bestRight = right;
+            }
+        }
+        if (best == null) return false;
+        String old = best.text;
+        if (bestRight) {
+            Ink.setStrokeText(best, Ink.concatText(old, txt));
+        } else {
+            String nt = Ink.concatText(txt, old);
+            float fs = Ink.textSizeOf(best);
+            String prefix = nt.substring(0, nt.length() - old.length());
+            best.pts[0] -= Ink.textAdvance(prefix, fs);
+            Ink.setStrokeText(best, nt);
+        }
+        return true;
     }
 
     // ---------- 文本对象编辑 / 图形规整 / 停笔逐行美化 ----------
@@ -3245,7 +3300,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             markUnsavedLocked();
             scheduleSaveLocked();
         }
-        toastLocked(on ? "停笔逐行美化已开启：写完一行停 1 秒多，自动替换为楷体" : "停笔逐行美化已关闭");
+        toastLocked(on ? "停笔逐行美化已开启：写完一行停不到 1 秒，自动替换为楷体" : "停笔逐行美化已关闭");
     }
 
     public boolean isAutoBeautifyBusy() {
@@ -3289,7 +3344,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             if (!autoBeautify) return;
             if (penDown) return;
             if (autoRunning) {
-                mainH.postDelayed(autoBeautifyRunnable, 500L);
+                mainH.postDelayed(autoBeautifyRunnable, 120L);
                 return;
             }
             seq = autoSeq;
@@ -3305,7 +3360,25 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             Ink.pointBBox(anchor, ab);
             float acy = (ab[1] + ab[3]) * 0.5f;
             float ah = Math.max(12f, ab[3] - ab[1]);
-            float band = Math.max(ah * 0.85f, 20f);
+            // 「一行」的纵向范围不能只看锚点那一笔：多笔字的最后一笔常常只是一横 / 一点 / 一小竖（很矮），
+            // 按它自己的高度取带会把同一个字的上半截漏在带外，只拿半截字去识别，必然认不出或认错。
+            // 所以带高取「锚点笔画高度」与「一行手写高度（约 104dp，随当前缩放换算成世界单位）」的较大值，
+            // 再参考附近已识别文本（楷体字）的高度：在已识别的字后面接着写时，它就是当前手写的行高。
+            float band = Math.max(ah * 0.85f, 72f * density / Math.max(0.01f, vs));
+            float[] tb = new float[4];
+            float bestDy = Float.MAX_VALUE;
+            for (Ink.Stroke st : strokes) {
+                if (st == null || st.type != Ink.TYPE_TEXT || st.text == null || st.text.isEmpty()) continue;
+                Ink.textBox(st, tb);
+                float th = tb[3] - tb[1];
+                if (!(th > 4f)) continue;
+                float dy = Math.abs((tb[1] + tb[3]) * 0.5f - acy);
+                if (dy > band * 2f) continue;
+                if (dy < bestDy) {
+                    bestDy = dy;
+                    band = Math.max(band, th * 1.3f);
+                }
+            }
             ArrayList<Ink.Stroke> cand = new ArrayList<>();
             float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
             for (Ink.Stroke st : strokes) {
@@ -3324,6 +3397,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             frame = renderOcrInkForLocked(cand, x0 - pad, y0 - pad, x1 + pad, y1 + pad);
             if (frame == null) return;
             autoRunning = true;
+            Log.d(TAG, "autoBeautify start frame=" + frame.bmp.getWidth() + "x" + frame.bmp.getHeight());
         }
         try {
             ensureAutoOcrExec().submit(new Runnable() {
@@ -3368,7 +3442,32 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 return;
             }
             if (res.lines <= 0) return;
-            int n = applyOcrText(frame, res);
+            // 带子比原来宽了，可能把上下相邻行的笔迹也渲进同一张图；只替换「墨迹框盖住锚点」的那一行，
+            // 别顺手把别的行也换了。
+            List<HandwritingOcr.Line> keep = null;
+            Ink.Stroke anchor = null;
+            for (Ink.Stroke st : strokes) {
+                if (st != null && st.id == lastInkStrokeId) {
+                    anchor = st;
+                    break;
+                }
+            }
+            if (anchor != null && anchor.type == Ink.TYPE_PEN && anchor.n > 0) {
+                float[] ab = new float[4];
+                Ink.pointBBox(anchor, ab);
+                float acx = (ab[0] + ab[2]) * 0.5f, acy = (ab[1] + ab[3]) * 0.5f;
+                keep = new ArrayList<>();
+                for (HandwritingOcr.Line ln : res.lineList) {
+                    float lx0 = frame.x0 + ln.x0 / frame.scale;
+                    float lx1 = frame.x0 + (ln.x1 + 1) / frame.scale;
+                    float ly0 = frame.y0 + ln.y0 / frame.scale;
+                    float ly1 = frame.y0 + (ln.y1 + 1) / frame.scale;
+                    float m = Math.max(4f, (ly1 - ly0) * 0.25f);
+                    if (acx >= lx0 - m && acx <= lx1 + m && acy >= ly0 - m && acy <= ly1 + m) keep.add(ln);
+                }
+            }
+            int n = (keep == null || keep.isEmpty()) ? applyOcrText(frame, res) : applyOcrList(frame, keep);
+            Log.d(TAG, "autoBeautify done ms=" + res.ms + " lines=" + res.lines + " n=" + n);
             if (n > 0) {
                 toastLocked("停笔美化 · " + n + " 行 → 楷体 · 可撤销");
             }

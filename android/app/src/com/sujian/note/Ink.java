@@ -291,11 +291,51 @@ public final class Ink {
         return s;
     }
 
+    /**
+     * 按已有文本对象的字号与基线生成新文本对象：让「识别完一句后在后面接着写」的新字
+     * 与前面的字同字号、同一条基线（不随这次手写的大小 / 高低浮动）。墨迹左边缘落在 left。
+     */
+    public static Stroke makeTextStrokeAligned(String text, float left, float baseY, float fs, int color) {
+        Stroke s = new Stroke();
+        s.id = newId();
+        s.type = TYPE_TEXT;
+        s.color = color | 0xFF000000;
+        s.tp = 0;
+        s.size = 0;
+        s.text = text == null ? "" : text;
+        if (!(fs > 1f)) fs = 24f;
+        Paint p = textPaint();
+        p.setTextSize(fs);
+        Rect r = new Rect();
+        p.getTextBounds(s.text, 0, s.text.length(), r);
+        s.pts = new float[]{left - r.left, baseY, fs};
+        s.n = 1;
+        return s;
+    }
+
     /** 修改文本对象内容（空串由调用方决定是否删除对象）；改完需 invalidate。 */
     public static void setStrokeText(Stroke s, String text) {
         if (s == null) return;
         s.text = text == null ? "" : text;
         invalidate(s);
+    }
+
+    /** 给定字号下这段文字的排版宽度（advance，drawText 起笔到下一个字起笔的距离）。 */
+    public static float textAdvance(String text, float fs) {
+        if (text == null || text.isEmpty()) return 0f;
+        Paint p = textPaint();
+        p.setTextSize(fs > 1f ? fs : 24f);
+        return p.measureText(text);
+    }
+
+    /** 把 right 接在 left 后面；两个 ASCII 字母/数字相邻时补一个空格（拼接已有文字对象用）。 */
+    public static String concatText(String left, String right) {
+        String a = left == null ? "" : left;
+        String b = right == null ? "" : right;
+        if (a.length() > 0 && b.length() > 0 && asciiAlnum(a.charAt(a.length() - 1)) && asciiAlnum(b.charAt(0))) {
+            return a + " " + b;
+        }
+        return a + b;
     }
 
     private static boolean asciiAlnum(char c) {
