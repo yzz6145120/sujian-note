@@ -42,8 +42,6 @@ public final class HandwritingOcr {
 
     /** 识别模型输入高度（PP-OCRv4 rec 固定 48）。 */
     private static final int REC_H = 48;
-    /** 单次推理的输入宽度上限：过长的行按空白处切成几段分别识别。 */
-    private static final int MAX_LINE_W = 1400;
     /** 模型输入宽度上限（与高度成比例缩放后的上限）。 */
     private static final int MAX_TENSOR_W = 2048;
     /** 亮度低于此值视为墨迹。 */
@@ -470,6 +468,7 @@ public final class HandwritingOcr {
         float bestFailConf = 0f;
         String bestFailRaw = "";
         StringBuilder notes = new StringBuilder();
+        int failN = 0;
         for (int j = 0; j < chunks.size(); j++) {
             int[] c = chunks.get(j);
             Rec r = recBox(ink, c[0], c[1], c[2], c[3], p);
@@ -489,13 +488,24 @@ public final class HandwritingOcr {
                 confN += len;
                 sb.append(r.text);
                 if (r.low) anyLow = true;
-            } else if (r.conf >= bestFailConf && !r.raw.isEmpty()) {
-                bestFailConf = r.conf;
-                bestFailRaw = r.raw;
+            } else {
+                failN++;
+                if (r.conf >= bestFailConf && !r.raw.isEmpty()) {
+                    bestFailConf = r.conf;
+                    bestFailRaw = r.raw;
+                }
             }
             if (r.note != null && !r.note.isEmpty()) {
                 if (notes.length() > 0) notes.append(" · ");
                 notes.append(r.note);
+            }
+        }
+        // 切段后有段落认不出：把整行压到一张张量里再试一次，认出来且不差就采用（避免只认到半截词）
+        if (chunks.size() > 1 && failN > 0) {
+            Rec whole = recBox(ink, x0, y0, x1, y1, p);
+            if (whole.has() && (sb.length() == 0 || whole.conf >= 0.50f)) {
+                whole.note = (notes.length() > 0 ? notes + " · " : "") + "整行兜底 " + fmt2(whole.conf);
+                return whole;
             }
         }
         Rec out = new Rec();
@@ -630,19 +640,34 @@ public final class HandwritingOcr {
         splitTall(out, cut, bot, rowInk, lineH, gate);
     }
 
-    /** 把过宽的行在「墨迹最少的列」处切开，切成宽度 ≤ MAX_LINE_W 的几段。 */
+    /**
+     * 把过宽的行切段：判据是「缩到 48 高之后模型输入宽度会不会超过 MAX_TENSOR_W」，而不是位图像素宽。
+     * 位图是按屏幕密度渲染的（2–2.5 倍），一行普通英文单词的位图宽度就可能有 1500–2000px，
+     * 若按像素宽切，会把单词拦腰截断（曾经 hello 只认出 he）。
+     * 切点优先选窗口内真正的空白列（列墨迹为 0）的中部，避免切在字母上。
+     */
     private static List<int[]> splitWide(int x0, int y0, int x1, int y1, byte[] mask, int W, int H) {
         List<int[]> out = new ArrayList<>();
-        int w = x1 - x0 + 1;
-        if (w <= MAX_LINE_W) {
+        int w = x1 - x0 + 1, h = Math.max(1, y1 - y0 + 1);
+        float norm = REC_H * (float) w / h;
+        if (norm <= MAX_TENSOR_W) {
             out.add(new int[]{x0, y0, x1, y1});
             return out;
         }
-        int n = (int) Math.ceil(w / (float) MAX_LINE_W);
+        int n = (int) Math.ceil(norm / (MAX_TENSOR_W * 0.85f));
+        if (n < 2) n = 2;
+        int[] colInk = new int[w];
+        for (int xx = 0; xx < w; xx++) {
+            int cnt = 0;
+            for (int yy = y0; yy <= y1; yy++) {
+                if (mask[yy * W + x0 + xx] != 0) cnt++;
+            }
+            colInk[xx] = cnt;
+        }
         int[] cuts = new int[n + 1];
         cuts[0] = x0;
         cuts[n] = x1 + 1;
-        int win = Math.max(8, Math.min(120, (y1 - y0 + 1) / 2));
+        int win = Math.max(8, Math.min(160, Math.round(h * 0.6f)));
         for (int k = 1; k < n; k++) {
             int target = x0 + Math.round(w * k / (float) n);
             int best = target;
@@ -650,11 +675,8 @@ public final class HandwritingOcr {
             int a = Math.max(cuts[k - 1] + 8, target - win);
             int b = Math.min(x1 - 8, target + win);
             for (int xx = a; xx <= b; xx++) {
-                int ink = 0;
-                for (int yy = y0; yy <= y1; yy++) {
-                    if (mask[yy * W + xx] != 0) ink++;
-                }
-                if (ink < bestInk) {
+                int ink = colInk[xx - x0];
+                if (ink < bestInk || (ink == bestInk && ink == 0 && Math.abs(xx - target) < Math.abs(best - target))) {
                     bestInk = ink;
                     best = xx;
                 }
@@ -813,7 +835,6 @@ public final class HandwritingOcr {
     private static Rec recCrop(Bitmap ink, int x0, int y0, int x1, int y1, int pad, Params p) throws Exception {
         int w = x1 - x0 + 1, h = y1 - y0 + 1;
         Bitmap crop = null;
-        Bitmap scaled = null;
         try {
             crop = Bitmap.createBitmap(ink, x0, y0, w, h);
             if (pad > 0) {
@@ -829,18 +850,42 @@ public final class HandwritingOcr {
             int W = Math.round(REC_H * (float) w / h);
             if (W < 16) W = 16;
             W = Math.min(MAX_TENSOR_W, (W + 7) / 8 * 8);
-            scaled = Bitmap.createScaledBitmap(crop, W, REC_H, true);
-            int[] px = new int[W * REC_H];
-            scaled.getPixels(px, 0, W, 0, 0, W, REC_H);
 
+            // 盒式平均下采样（不是双线性抽点）：细笔画（细笔 + 低压力）缩到 48 高时如果只抽样，
+            // 宽 3px 的竖线落在 13px 的采样格子里大概率整条丢失，识别直接空；这里按目标像素覆盖的
+            // 源像素求平均墨迹覆盖率，再把覆盖率 ×2.5 提亮，细线也能留下一条够黑的线。
             final int plane = REC_H * W;
+            float[] acc = new float[plane];
+            int[] cnt = new int[plane];
+            int[] px = new int[w * h];
+            crop.getPixels(px, 0, w, 0, 0, w, h);
+            for (int y = 0; y < h; y++) {
+                int dy = (int) ((long) y * REC_H / h);
+                if (dy >= REC_H) dy = REC_H - 1;
+                int base = y * w;
+                int dbase = dy * W;
+                for (int x = 0; x < w; x++) {
+                    int c = px[base + x];
+                    int lum = (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 151 + (c & 255) * 28) >> 8;
+                    int dx = (int) ((long) x * W / w);
+                    if (dx >= W) dx = W - 1;
+                    acc[dbase + dx] += lum;
+                    cnt[dbase + dx]++;
+                }
+            }
             float[] data = new float[plane * 3];
-            for (int i = 0; i < px.length; i++) {
-                int c = px[i];
+            for (int i = 0; i < plane; i++) {
+                float v = cnt[i] > 0 ? acc[i] / cnt[i] : 255f;
+                float cov = 1f - v / 255f;
+                if (cov < 0f) cov = 0f;
+                cov *= 2.5f;
+                if (cov > 1f) cov = 1f;
+                float g = 255f * (1f - cov);
                 // 模型按 BGR 训练：通道 0=B、1=G、2=R；灰度图三通道相同
-                data[i] = ((c & 255) / 255f - 0.5f) / 0.5f;
-                data[plane + i] = (((c >> 8) & 255) / 255f - 0.5f) / 0.5f;
-                data[2 * plane + i] = (((c >> 16) & 255) / 255f - 0.5f) / 0.5f;
+                float nv = (g / 255f - 0.5f) / 0.5f;
+                data[i] = nv;
+                data[plane + i] = nv;
+                data[2 * plane + i] = nv;
             }
 
             long[] shape = new long[]{1, 3, REC_H, W};
@@ -853,12 +898,6 @@ public final class HandwritingOcr {
                 return decode(seq, p);
             }
         } finally {
-            if (scaled != null && scaled != crop) {
-                try {
-                    scaled.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
             if (crop != null) {
                 try {
                     crop.recycle();
@@ -948,7 +987,8 @@ public final class HandwritingOcr {
                         note = "次选 " + clip(applyCase(raw, hit.alt));
                     }
                     if (greedyOk && hit.conf > bestConf) bestConf = hit.conf;
-                } else if (hit.conf >= 0.30f && (!greedyOk || SpellFix.hasUnknownToken(raw))) {
+                } else if (hit.conf >= Math.max(0.45f, p.minConf * 0.85f)
+                        && (!greedyOk || SpellFix.hasUnknownToken(raw))) {
                     // 词典重排给出了更像词的读法：模型对那几个字母的置信度可能偏低，但仍比「认成不成词的串」可信
                     note = "词典 " + clip(raw) + "→" + clip(bt) + " " + fmt2(hit.conf);
                     bestText = bt;

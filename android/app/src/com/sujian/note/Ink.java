@@ -292,6 +292,34 @@ public final class Ink {
     }
 
     /**
+     * 生成一个 TYPE_TEXT 文本对象，字号由调用方给定（识别替换时按手写笔的粗细换算），
+     * 墨迹左边缘落在 left、纵向在 (top, top+boxH) 内居中。
+     */
+    public static Stroke makeTextStrokeSized(String text, float left, float top, float boxW, float boxH,
+                                             float fs, int color) {
+        Stroke s = new Stroke();
+        s.id = newId();
+        s.type = TYPE_TEXT;
+        s.color = color | 0xFF000000;
+        s.tp = 0;
+        s.size = 0;
+        s.text = text == null ? "" : text;
+        if (!(fs > 1f)) fs = 24f;
+        if (boxH < 1f) boxH = 1f;
+        Paint p = textPaint();
+        p.setTextSize(fs);
+        Rect r = new Rect();
+        p.getTextBounds(s.text, 0, s.text.length(), r);
+        float inkH = r.height() > 0 ? r.height() : fs * 0.8f;
+        float inkTop = top + (boxH - inkH) * 0.5f;
+        float dx = left - r.left;
+        float baseY = inkTop - r.top;
+        s.pts = new float[]{dx, baseY, fs};
+        s.n = 1;
+        return s;
+    }
+
+    /**
      * 按已有文本对象的字号与基线生成新文本对象：让「识别完一句后在后面接着写」的新字
      * 与前面的字同字号、同一条基线（不随这次手写的大小 / 高低浮动）。墨迹左边缘落在 left。
      */

@@ -201,6 +201,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
 
     // 停笔逐行美化（自动 OCR 替换最新一行）
     private static final long AUTO_BEAUTIFY_MS = 900L;
+    /** 识别出来的文字字号 / 手写实际笔画宽度（世界单位）：中号笔常见宽度约 2.9 → 字号约 55。 */
+    private static final float FS_PER_STROKE_W = 19f;
     private boolean autoRunning;
     private int autoSeq;
     private long lastInkStrokeId = -1;
@@ -3015,6 +3017,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             boolean[] kill = new boolean[strokes.size()];
             int[] lineColors = new int[valid];
             int[] lineVotes = new int[valid];
+            // 每行被替换笔迹的「实际笔画粗细」累计（世界单位）：用来决定识别出来的文字字号
+            float[] lineWSum = new float[valid];
+            int[] lineWCnt = new int[valid];
             for (int k = 0; k < valid; k++) lineColors[k] = -1;
             int removed = 0;
             float[] sb = new float[4];
@@ -3036,6 +3041,14 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 if (hit < 0) continue;
                 kill[i] = true;
                 removed++;
+                // 累计实际笔画宽度（笔宽档位 × 压感增益，按采样点求平均）
+                if (st.pts != null && st.n > 0) {
+                    int pn = Math.min(st.n, st.pts.length / 3);
+                    for (int q = 0; q < pn; q++) {
+                        lineWSum[hit] += Ink.widthAt(Ink.TYPE_PEN, st.size, st.pts[q * 3 + 2]);
+                        lineWCnt[hit]++;
+                    }
+                }
                 // Boyer–Moore 投票取该行的主色（通常是黑色）
                 int col = st.color & 0xFFFFFF;
                 if (lineColors[hit] == -1) {
@@ -3070,7 +3083,15 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     // 同一行已有楷体文字（只是隔得远一些没并入）：沿用它的字号和基线，写多少段都一样大、在同一行
                     t = Ink.makeTextStrokeAligned(ltext[k], lx0[k], rowRef.pts[1], Ink.textSizeOf(rowRef), color);
                 } else {
-                    t = Ink.makeTextStroke(ltext[k], lx0[k], ly0[k], lx1[k] - lx0[k], ly1[k] - ly0[k], color);
+                    // 字号跟着手写笔的粗细走：粗笔 → 大一点的字，细笔 → 小一点的字
+                    float avgW = lineWCnt[k] > 0
+                            ? lineWSum[k] / lineWCnt[k]
+                            : Ink.widthAt(Ink.TYPE_PEN, 1, 0.6f);
+                    float fs = avgW * FS_PER_STROKE_W;
+                    if (fs < 14f) fs = 14f;
+                    if (fs > 220f) fs = 220f;
+                    t = Ink.makeTextStrokeSized(ltext[k], lx0[k], ly0[k],
+                            lx1[k] - lx0[k], ly1[k] - ly0[k], fs, color);
                 }
                 strokes.add(t);
             }
