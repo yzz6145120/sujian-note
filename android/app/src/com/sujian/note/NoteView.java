@@ -2877,6 +2877,51 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
+    /**
+     * 本地 OCR 专用墨迹位图：白底黑字、无纸纹、只画普通笔迹（荧光笔不算），长边 ≤ 2000px。
+     * 与导出位图分离，保证「空白 / 点阵 / 横格」三种背景识别效果一致。无笔迹返回 null。
+     */
+    public Bitmap renderOcrInk() {
+        synchronized (lock) {
+            if (strokes.isEmpty()) return null;
+            float[] bb = Ink.contentBBox(strokes);
+            if (bb == null) return null;
+            float pad = Ink.EXPORT_PAD;
+            float x0 = bb[0] - pad, y0 = bb[1] - pad, x1 = bb[2] + pad, y1 = bb[3] + pad;
+            float bw = Math.max(1f, x1 - x0), bh = Math.max(1f, y1 - y0);
+            float s = Math.min(2f * density, 2000f / Math.max(bw, bh));
+            if (!(s > 0f) || Float.isInfinite(s)) s = 1f;
+            int W = Math.max(1, Math.round(bw * s));
+            int H = Math.max(1, Math.round(bh * s));
+            if ((long) W * H > 9000000L) {
+                float f = (float) Math.sqrt(9000000.0 / ((double) W * H));
+                W = Math.max(1, Math.round(W * f));
+                H = Math.max(1, Math.round(H * f));
+                s *= f;
+            }
+            Bitmap bmp;
+            try {
+                bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
+            } catch (Throwable t) {
+                return null;
+            }
+            Canvas c = new Canvas(bmp);
+            c.drawColor(Color.WHITE);
+            c.save();
+            c.scale(s, s);
+            c.translate(-x0, -y0);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(0xFF000000);
+            for (Ink.Stroke st : strokes) {
+                if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
+                Ink.drawStroke(c, st, p);
+            }
+            c.restore();
+            return bmp;
+        }
+    }
+
     // ---------- HUD 波形 ----------
     private void pushWave(float[] arr, float v, boolean pen) {
         if (v < 0f) v = 0f;

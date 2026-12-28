@@ -1,273 +1,141 @@
 package com.sujian.note;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.graphics.Bitmap;
-import android.util.Base64;
 
-import org.json.JSONArray;
-import org.json.JSONObject;
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
-import java.io.UnsupportedEncodingException;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.net.URLEncoder;
+import java.io.InputStreamReader;
+import java.nio.FloatBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
- * HandwritingOcr —— 手写识别（Beta）：把整页位图交给百度智能云「手写文字识别」接口，取回纯文本。
- * 仅用系统 API（HttpURLConnection / org.json / android.util.Base64），零第三方依赖。
- * 凭证与 access_token 只存在本机 SharedPreferences；只有用户主动点「识别手写」时才会联网。
+ * HandwritingOcr —— 手写识别（Beta，设备本地推理）。
+ *
+ * 引擎：ONNX Runtime（Android）跑 PP-OCRv4 中文单行识别模型，模型与词典随 APK 放在 assets/ocr 下。
+ * 全程在本机完成，不联网、不写盘、不需要任何账号：整页墨迹位图 → 行切分 → 逐行缩到 48px 高 → 推理 → CTC 解码。
+ * 必须在工作线程调用（整页多行时可能耗时数百毫秒到数秒）。
  */
 public final class HandwritingOcr {
-    private static final String PREFS = "sujian_ocr";
-    private static final String K_AK = "ak";
-    private static final String K_SK = "sk";
-    private static final String K_TOKEN = "token";
-    private static final String K_EXPIRE = "token_expire";
+    private static final String MODEL_ASSET = "ocr/ch_PP-OCRv4_rec.onnx";
+    private static final String DICT_ASSET = "ocr/ppocr_keys_v1.txt";
+    private static final String INPUT_NAME = "x";
 
-    private static final String TOKEN_URL = "https://aip.baidubce.com/oauth/2.0/token";
-    private static final String OCR_URL = "https://aip.baidubce.com/rest/2.0/ocr/v1/handwriting";
+    /** 识别模型输入高度（PP-OCRv4 rec 固定 48）。 */
+    private static final int REC_H = 48;
+    /** 单次推理的输入宽度上限：过长的行按空白处切成几段分别识别。 */
+    private static final int MAX_LINE_W = 1400;
+    /** 模型输入宽度上限（与高度成比例缩放后的上限）。 */
+    private static final int MAX_TENSOR_W = 2048;
+    /** 亮度低于此值视为墨迹。 */
+    private static final int INK_THRESHOLD = 150;
+    /** 整行平均置信度低于此值视为噪声（画图、涂改等）丢弃。 */
+    private static final float MIN_LINE_CONF = 0.75f;
 
-    /** 上传图片长边上限（px）：满足接口 ≤4096 的约束，同时把 base64 体积压在 4MB 以内。 */
-    private static final int MAX_EDGE = 2048;
-    private static final int JPEG_QUALITY = 88;
-    private static final int MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-    /** token 提前 60 秒视为过期。 */
-    private static final long TOKEN_SKEW_MS = 60000L;
+    private static final Object INIT_LOCK = new Object();
+    private static OrtEnvironment env;
+    private static OrtSession session;
+    private static String[] dict;
 
     private HandwritingOcr() {
     }
 
-    /** 识别结果：成功带 text（可能为空串），失败带中文 error 文案。 */
+    /** 识别结果：成功带 text（可能为空串）；失败带中文 error 文案。 */
     public static final class Result {
         public final boolean ok;
         public final String text;
         public final String error;
+        /** 识别出的行数。 */
+        public final int lines;
+        /** 整次识别耗时（毫秒，含模型加载）。 */
+        public final long ms;
 
-        private Result(boolean ok, String text, String error) {
+        private Result(boolean ok, String text, String error, int lines, long ms) {
             this.ok = ok;
             this.text = text;
             this.error = error;
+            this.lines = lines;
+            this.ms = ms;
         }
 
-        static Result ok(String text) {
-            return new Result(true, text == null ? "" : text, null);
+        static Result ok(String text, int lines, long ms) {
+            return new Result(true, text == null ? "" : text, null, lines, ms);
         }
 
-        static Result fail(String error) {
-            return new Result(false, null, error == null || error.isEmpty() ? "未知错误" : error);
-        }
-    }
-
-    private static final class OcrApiException extends Exception {
-        final int code;
-
-        OcrApiException(int code, String msg) {
-            super(msg);
-            this.code = code;
+        static Result fail(String error, long ms) {
+            return new Result(false, null, error == null || error.isEmpty() ? "未知错误" : error, 0, ms);
         }
     }
 
-    // ---------- 凭证 ----------
-
-    private static SharedPreferences prefs(Context c) {
-        return c.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-    }
-
-    public static String apiKey(Context c) {
-        return prefs(c).getString(K_AK, "");
-    }
-
-    public static String secretKey(Context c) {
-        return prefs(c).getString(K_SK, "");
-    }
-
-    public static boolean hasCredentials(Context c) {
-        return !apiKey(c).isEmpty() && !secretKey(c).isEmpty();
-    }
-
-    /** 保存凭证并丢弃旧的 access_token（换凭证后必须重新取）。 */
-    public static void setCredentials(Context c, String ak, String sk) {
-        prefs(c).edit().putString(K_AK, ak).putString(K_SK, sk).remove(K_TOKEN).remove(K_EXPIRE).apply();
-    }
-
-    // ---------- 识别入口 ----------
+    // ---------- 入口 ----------
 
     /**
-     * 同步识别一张整页位图；必须在工作线程调用（内部有网络请求）。
-     * 从不抛异常：所有失败都包成 Result.fail，文案可直接给用户看。
+     * 识别一张「白底黑字」的墨迹位图（由 NoteView.renderOcrInk() 生成）。
+     * 必须在工作线程调用；从不抛异常，所有失败都包成 Result.fail。
      */
-    public static Result recognize(Context ctx, Bitmap page) {
-        if (ctx == null || page == null || page.isRecycled()) return Result.fail("画布为空，无法识别");
-        String ak = apiKey(ctx);
-        String sk = secretKey(ctx);
-        if (ak.isEmpty() || sk.isEmpty()) return Result.fail("尚未配置识别凭证（API Key / Secret Key）");
-
-        byte[] jpg = prepareImage(page);
-        if (jpg == null) return Result.fail("当前页渲染失败");
-        if (jpg.length > MAX_IMAGE_BYTES) return Result.fail("当前页内容过多，图片超过 4MB，写少一点再试");
-
-        String b64 = Base64.encodeToString(jpg, Base64.NO_WRAP);
+    public static Result recognize(Context ctx, Bitmap ink) {
+        if (ctx == null || ink == null || ink.isRecycled()) return Result.fail("画布为空，无法识别", 0);
+        long t0 = System.currentTimeMillis();
         try {
-            String token = token(ctx, ak, sk, false);
+            ensureEngine(ctx);
+            return runOcr(ink, t0);
+        } catch (OutOfMemoryError e) {
+            return Result.fail("内存不足：手稿内容太多，换小一点的页面再试", System.currentTimeMillis() - t0);
+        } catch (Throwable t) {
+            return Result.fail("本地识别出错：" + brief(t), System.currentTimeMillis() - t0);
+        }
+    }
+
+    /** 引擎是否已经加载好（模型在内存中）。 */
+    public static boolean isReady() {
+        synchronized (INIT_LOCK) {
+            return session != null;
+        }
+    }
+
+    // ---------- 引擎加载 ----------
+
+    private static void ensureEngine(Context ctx) throws Exception {
+        synchronized (INIT_LOCK) {
+            if (session != null) return;
+            byte[] model = readAsset(ctx, MODEL_ASSET);
+            String[] d = readDict(ctx, DICT_ASSET);
+            if (model == null || model.length < 1024) throw new Exception("模型文件缺失或损坏");
+            if (d == null || d.length < 1000) throw new Exception("识别词典缺失或损坏");
+            OrtEnvironment e = OrtEnvironment.getEnvironment();
+            OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
             try {
-                return Result.ok(requestText(token, b64));
-            } catch (OcrApiException e) {
-                // 110 / 111：access_token 失效或过期，强制刷新后重试一次
-                if (e.code == 110 || e.code == 111) {
-                    token = token(ctx, ak, sk, true);
-                    return Result.ok(requestText(token, b64));
-                }
-                throw e;
+                opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
+            } catch (Throwable ignored) {
             }
-        } catch (OcrApiException e) {
-            return Result.fail(e.getMessage());
-        } catch (IOException e) {
-            return Result.fail("网络不可用或超时：" + brief(e));
-        } catch (Throwable t) {
-            return Result.fail("识别出错：" + brief(t));
+            int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+            try {
+                opts.setIntraOpNumThreads(threads);
+            } catch (Throwable ignored) {
+            }
+            OrtSession s = e.createSession(model, opts);
+            env = e;
+            dict = d;
+            session = s;
         }
     }
 
-    // ---------- 图片准备 ----------
-
-    /** 整页位图 → 长边 ≤ MAX_EDGE 的 JPEG 字节；失败返回 null。不修改、不回收传入的位图。 */
-    public static byte[] prepareImage(Bitmap src) {
-        if (src == null || src.isRecycled()) return null;
-        int w = src.getWidth();
-        int h = src.getHeight();
-        if (w <= 0 || h <= 0) return null;
-        int longEdge = Math.max(w, h);
-        Bitmap b = src;
-        boolean scaled = false;
+    private static byte[] readAsset(Context ctx, String name) throws Exception {
+        InputStream is = ctx.getApplicationContext().getAssets().open(name);
         try {
-            if (longEdge > MAX_EDGE) {
-                float f = MAX_EDGE / (float) longEdge;
-                int nw = Math.max(1, Math.round(w * f));
-                int nh = Math.max(1, Math.round(h * f));
-                b = Bitmap.createScaledBitmap(src, nw, nh, true);
-                if (b == null) return null;
-                scaled = b != src;
-            }
-            byte[] out = Exporters.encodeBitmap(b, Exporters.FMT_JPG, JPEG_QUALITY);
-            if (out != null && out.length > MAX_IMAGE_BYTES) {
-                out = Exporters.encodeBitmap(b, Exporters.FMT_JPG, 70);
-            }
-            return out;
-        } catch (Throwable t) {
-            return null;
-        } finally {
-            if (scaled) {
-                try {
-                    b.recycle();
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-    }
-
-    // ---------- 网络 ----------
-
-    /** 取 access_token：优先用本机缓存（未过期），refresh=true 时强制向服务端重新申请。 */
-    private static String token(Context ctx, String ak, String sk, boolean refresh) throws IOException, OcrApiException {
-        SharedPreferences p = prefs(ctx);
-        long now = System.currentTimeMillis();
-        if (!refresh) {
-            String cached = p.getString(K_TOKEN, "");
-            if (!cached.isEmpty() && now < p.getLong(K_EXPIRE, 0L) - TOKEN_SKEW_MS) return cached;
-        }
-        String url = TOKEN_URL + "?grant_type=client_credentials&client_id=" + enc(ak) + "&client_secret=" + enc(sk);
-        JSONObject j = parseJson(http("GET", url, null, null));
-        String t = j.optString("access_token", "");
-        if (t.isEmpty()) {
-            String desc = j.optString("error_description", j.optString("error", ""));
-            throw new OcrApiException(-1, "获取访问令牌失败：请检查 API Key / Secret Key 是否正确"
-                    + (desc.isEmpty() ? "" : "（" + desc + "）"));
-        }
-        long exp = now + j.optLong("expires_in", 2592000L) * 1000L;
-        p.edit().putString(K_TOKEN, t).putLong(K_EXPIRE, exp).apply();
-        return t;
-    }
-
-    /** 调手写文字识别接口，返回拼好的文本（按行）。错误码转成中文 OcrApiException。 */
-    private static String requestText(String token, String b64) throws IOException, OcrApiException {
-        String form = "image=" + enc(b64) + "&detect_direction=true&recognize_granularity=big";
-        String resp = http("POST", OCR_URL + "?access_token=" + enc(token), form, "application/x-www-form-urlencoded");
-        JSONObject j = parseJson(resp);
-        if (j.has("error_code")) {
-            int code = j.optInt("error_code", -1);
-            throw new OcrApiException(code, describeError(code, j.optString("error_msg", "")));
-        }
-        JSONArray arr = j.optJSONArray("words_result");
-        StringBuilder sb = new StringBuilder();
-        if (arr != null) {
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.optJSONObject(i);
-                if (o == null) continue;
-                String w = o.optString("words", "");
-                if (w.isEmpty()) continue;
-                if (sb.length() > 0) sb.append('\n');
-                sb.append(w);
-            }
-        }
-        return sb.toString();
-    }
-
-    private static JSONObject parseJson(String s) throws IOException {
-        try {
-            return new JSONObject(s);
-        } catch (Throwable t) {
-            throw new IOException("响应不是有效 JSON");
-        }
-    }
-
-    private static String http(String method, String urlStr, String body, String contentType) throws IOException {
-        HttpURLConnection c = null;
-        try {
-            c = (HttpURLConnection) new URL(urlStr).openConnection();
-            c.setConnectTimeout(12000);
-            c.setReadTimeout(30000);
-            c.setRequestMethod(method);
-            c.setUseCaches(false);
-            if (body != null) {
-                byte[] data = body.getBytes(StandardCharsets.UTF_8);
-                c.setDoOutput(true);
-                c.setRequestProperty("Content-Type", contentType);
-                c.setFixedLengthStreamingMode(data.length);
-                OutputStream os = c.getOutputStream();
-                try {
-                    os.write(data);
-                    os.flush();
-                } finally {
-                    try {
-                        os.close();
-                    } catch (Throwable ignored) {
-                    }
-                }
-            }
-            int code = c.getResponseCode();
-            InputStream is = code >= 400 ? c.getErrorStream() : c.getInputStream();
-            String text = readAll(is);
-            if (code >= 400) throw new IOException("HTTP " + code);
-            return text;
-        } finally {
-            if (c != null) c.disconnect();
-        }
-    }
-
-    private static String readAll(InputStream is) throws IOException {
-        if (is == null) return "";
-        try {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(12 * 1024 * 1024);
+            byte[] buf = new byte[64 * 1024];
             int n;
             while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
-            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            return bos.toByteArray();
         } finally {
             try {
                 is.close();
@@ -276,42 +144,319 @@ public final class HandwritingOcr {
         }
     }
 
-    private static String enc(String s) {
+    private static String[] readDict(Context ctx, String name) throws Exception {
+        InputStream is = ctx.getApplicationContext().getAssets().open(name);
+        BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8));
         try {
-            return URLEncoder.encode(s == null ? "" : s, "UTF-8");
-        } catch (UnsupportedEncodingException e) {
+            List<String> list = new ArrayList<>(7000);
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.isEmpty()) continue;
+                list.add(line);
+            }
+            return list.toArray(new String[0]);
+        } finally {
+            try {
+                br.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    // ---------- 识别主流程 ----------
+
+    private static Result runOcr(Bitmap ink, long t0) throws Exception {
+        final int W = ink.getWidth();
+        final int H = ink.getHeight();
+        if (W < 4 || H < 4) return Result.fail("画布太小，无法识别", System.currentTimeMillis() - t0);
+
+        // 1) 二值化：亮度 < INK_THRESHOLD 记为墨迹，同时统计行投影
+        byte[] mask = new byte[W * H];
+        int[] rowInk = new int[H];
+        int[] row = new int[W];
+        for (int y = 0; y < H; y++) {
+            ink.getPixels(row, 0, W, 0, y, W, 1);
+            int base = y * W;
+            int cnt = 0;
+            for (int x = 0; x < W; x++) {
+                int c = row[x];
+                int lum = (((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 151 + (c & 255) * 28) >> 8;
+                if (lum < INK_THRESHOLD) {
+                    mask[base + x] = 1;
+                    cnt++;
+                }
+            }
+            rowInk[y] = cnt;
+        }
+
+        // 2) 行投影 → 文本行
+        List<int[]> lines = splitLines(mask, rowInk, W, H);
+        if (lines.isEmpty()) return Result.ok("", 0, System.currentTimeMillis() - t0);
+
+        // 3) 逐行裁剪 → 缩放 → 推理 → CTC 解码
+        StringBuilder out = new StringBuilder();
+        int okLines = 0;
+        for (int i = 0; i < lines.size(); i++) {
+            int[] b = lines.get(i);
+            int x0 = b[0], y0 = b[1], x1 = b[2], y1 = b[3];
+            List<int[]> chunks = splitWide(x0, y0, x1, y1, mask, W, H);
+            StringBuilder lineText = new StringBuilder();
+            int chars = 0;
+            for (int j = 0; j < chunks.size(); j++) {
+                int[] c = chunks.get(j);
+                String s = recBox(ink, c[0], c[1], c[2], c[3]);
+                if (s != null && s.length() > 0) {
+                    lineText.append(s);
+                    chars += s.length();
+                }
+            }
+            String line = lineText.toString().trim();
+            if (chars == 0 || line.isEmpty()) continue;
+            if (out.length() > 0) out.append('\n');
+            out.append(line);
+            okLines++;
+        }
+        return Result.ok(out.toString(), okLines, System.currentTimeMillis() - t0);
+    }
+
+    /** 行投影切行：连续有墨迹的行合成一段，按字典顺序合并被「点、短横」切开的小段，偏高的段再按谷底切开。 */
+    private static List<int[]> splitLines(byte[] mask, int[] rowInk, int W, int H) {
+        List<int[]> bands = new ArrayList<>();
+        int y = 0;
+        while (y < H) {
+            while (y < H && rowInk[y] == 0) y++;
+            if (y >= H) break;
+            int s = y;
+            while (y < H && rowInk[y] > 0) y++;
+            bands.add(new int[]{s, y - 1});
+        }
+        List<int[]> out = new ArrayList<>();
+        if (bands.isEmpty()) return out;
+
+        // 行高估计：所有分段（高度 >= 4）的中位数，对偶发合并/小点不敏感
+        List<Integer> hs = new ArrayList<>();
+        for (int i = 0; i < bands.size(); i++) {
+            int h = bands.get(i)[1] - bands.get(i)[0] + 1;
+            if (h >= 4) hs.add(h);
+        }
+        Collections.sort(hs);
+        int lineH = hs.isEmpty() ? 1 : hs.get(hs.size() / 2);
+        if (lineH < 8) {
+            int mx = 0;
+            for (int i = 0; i < bands.size(); i++) {
+                mx = Math.max(mx, bands.get(i)[1] - bands.get(i)[0] + 1);
+            }
+            lineH = Math.max(1, mx);
+        }
+        int mergeGap = Math.max(5, Math.round(lineH * 0.30f));
+
+        List<int[]> merged = new ArrayList<>();
+        int[] cur = null;
+        for (int i = 0; i < bands.size(); i++) {
+            int[] b = bands.get(i);
+            if (cur == null) {
+                cur = new int[]{b[0], b[1]};
+            } else if (b[0] - cur[1] - 1 <= mergeGap) {
+                cur[1] = b[1];
+            } else {
+                merged.add(cur);
+                cur = new int[]{b[0], b[1]};
+            }
+        }
+        if (cur != null) merged.add(cur);
+
+        // 偏高的段（两三行行距很窄粘在一起）按谷底切开
+        List<int[]> rows = new ArrayList<>();
+        for (int i = 0; i < merged.size(); i++) {
+            int[] b = merged.get(i);
+            splitTall(rows, b[0], b[1], rowInk, lineH);
+        }
+
+        // 每行求左右边界，跳过太矮的噪声段
+        List<int[]> result = new ArrayList<>();
+        int minLineH = Math.max(6, Math.round(lineH * 0.3f));
+        for (int i = 0; i < rows.size(); i++) {
+            int top = rows.get(i)[0], bot = rows.get(i)[1];
+            if (bot - top + 1 < minLineH) continue;
+            int bx0 = W, bx1 = -1;
+            for (int yy = top; yy <= bot; yy++) {
+                int base = yy * W;
+                for (int xx = 0; xx < W; xx++) {
+                    if (mask[base + xx] != 0) {
+                        if (xx < bx0) bx0 = xx;
+                        if (xx > bx1) bx1 = xx;
+                    }
+                }
+            }
+            if (bx1 < bx0) continue;
+            int pad = Math.max(6, Math.round((bot - top + 1) * 0.28f));
+            int x0 = Math.max(0, bx0 - pad);
+            int y0 = Math.max(0, top - pad);
+            int x1 = Math.min(W - 1, bx1 + pad);
+            int y1 = Math.min(H - 1, bot + pad);
+            result.add(new int[]{x0, y0, x1, y1});
+        }
+        return result;
+    }
+
+    /** 把高度明显超过一行（> 1.45 行高）的段在「墨迹最少的行」处切开；没有明显谷底（如大标题）则保留整段。 */
+    private static void splitTall(List<int[]> out, int top, int bot, int[] rowInk, int lineH) {
+        int h = bot - top + 1;
+        if (h <= lineH * 1.45f) {
+            out.add(new int[]{top, bot});
+            return;
+        }
+        int lo = top + Math.max(2, Math.round(lineH * 0.55f));
+        int hi = top + Math.round(lineH * 1.45f);
+        if (hi > bot - 2) hi = bot - 2;
+        if (lo > hi) {
+            out.add(new int[]{top, bot});
+            return;
+        }
+        int cut = lo, best = rowInk[lo];
+        for (int y = lo; y <= hi; y++) {
+            if (rowInk[y] < best) {
+                best = rowInk[y];
+                cut = y;
+            }
+        }
+        long sum = 0;
+        for (int y = top; y <= bot; y++) sum += rowInk[y];
+        double avg = sum / (double) h;
+        if (best > avg * 0.28) {
+            out.add(new int[]{top, bot});
+            return;
+        }
+        splitTall(out, top, cut - 1, rowInk, lineH);
+        splitTall(out, cut, bot, rowInk, lineH);
+    }
+
+    /** 把过宽的行在「墨迹最少的列」处切开，切成宽度 ≤ MAX_LINE_W 的几段。 */
+    private static List<int[]> splitWide(int x0, int y0, int x1, int y1, byte[] mask, int W, int H) {
+        List<int[]> out = new ArrayList<>();
+        int w = x1 - x0 + 1;
+        if (w <= MAX_LINE_W) {
+            out.add(new int[]{x0, y0, x1, y1});
+            return out;
+        }
+        int n = (int) Math.ceil(w / (float) MAX_LINE_W);
+        int[] cuts = new int[n + 1];
+        cuts[0] = x0;
+        cuts[n] = x1 + 1;
+        int win = Math.max(8, Math.min(120, (y1 - y0 + 1) / 2));
+        for (int k = 1; k < n; k++) {
+            int target = x0 + Math.round(w * k / (float) n);
+            int best = target;
+            int bestInk = Integer.MAX_VALUE;
+            int a = Math.max(cuts[k - 1] + 8, target - win);
+            int b = Math.min(x1 - 8, target + win);
+            for (int xx = a; xx <= b; xx++) {
+                int ink = 0;
+                for (int yy = y0; yy <= y1; yy++) {
+                    if (mask[yy * W + xx] != 0) ink++;
+                }
+                if (ink < bestInk) {
+                    bestInk = ink;
+                    best = xx;
+                }
+            }
+            cuts[k] = best;
+        }
+        for (int k = 0; k < n; k++) {
+            int a = Math.max(x0, cuts[k] - 4);
+            int b = Math.min(x1, cuts[k + 1] - 1 + 4);
+            if (b > a) out.add(new int[]{a, y0, b, y1});
+        }
+        return out;
+    }
+
+    /** 识别单个行框：裁剪 → 缩到 48 高 → 归一化 → 推理 → CTC 解码。空串表示没认出（或置信度过低）。 */
+    private static String recBox(Bitmap ink, int x0, int y0, int x1, int y1) throws Exception {
+        int w = x1 - x0 + 1, h = y1 - y0 + 1;
+        Bitmap crop = null;
+        Bitmap scaled = null;
+        try {
+            crop = Bitmap.createBitmap(ink, x0, y0, w, h);
+            int W = Math.round(REC_H * (float) w / h);
+            if (W < 16) W = 16;
+            W = Math.min(MAX_TENSOR_W, (W + 7) / 8 * 8);
+            scaled = Bitmap.createScaledBitmap(crop, W, REC_H, true);
+            int[] px = new int[W * REC_H];
+            scaled.getPixels(px, 0, W, 0, 0, W, REC_H);
+
+            final int plane = REC_H * W;
+            float[] data = new float[plane * 3];
+            for (int i = 0; i < px.length; i++) {
+                int c = px[i];
+                // 模型按 BGR 训练：通道 0=B、1=G、2=R；灰度图三通道相同
+                data[i] = ((c & 255) / 255f - 0.5f) / 0.5f;
+                data[plane + i] = (((c >> 8) & 255) / 255f - 0.5f) / 0.5f;
+                data[2 * plane + i] = (((c >> 16) & 255) / 255f - 0.5f) / 0.5f;
+            }
+
+            long[] shape = new long[]{1, 3, REC_H, W};
+            try (OnnxTensor tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape);
+                 OrtSession.Result res = session.run(Collections.singletonMap(INPUT_NAME, tensor))) {
+                float[][][] out = (float[][][]) res.get(0).getValue();
+                if (out == null || out.length == 0) return "";
+                float[][] seq = out[0];
+                StringBuilder sb = new StringBuilder();
+                int prev = -1;
+                double probSum = 0;
+                int probCnt = 0;
+                for (int t = 0; t < seq.length; t++) {
+                    float[] rowP = seq[t];
+                    int best = 0;
+                    float bestP = rowP[0];
+                    for (int c = 1; c < rowP.length; c++) {
+                        if (rowP[c] > bestP) {
+                            bestP = rowP[c];
+                            best = c;
+                        }
+                    }
+                    if (best != 0) {
+                        probSum += bestP;
+                        probCnt++;
+                    }
+                    // CTC：跳过 blank 和相邻重复
+                    if (best != 0 && best != prev) {
+                        sb.append(charOf(best));
+                    }
+                    prev = best;
+                }
+                if (probCnt == 0) return "";
+                float avg = (float) (probSum / probCnt);
+                if (avg < MIN_LINE_CONF) return "";
+                return sb.toString();
+            }
+        } finally {
+            if (scaled != null && scaled != crop) {
+                try {
+                    scaled.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+            if (crop != null) {
+                try {
+                    crop.recycle();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    /** 类别下标 → 字符：0 是 CTC blank，1..dict.length 是词典，最后一个类别是空格。 */
+    private static String charOf(int idx) {
+        if (idx >= 1 && idx <= dict.length) {
+            String s = dict[idx - 1];
             return s == null ? "" : s;
         }
+        return " ";
     }
 
     private static String brief(Throwable t) {
         String m = t.getMessage();
         if (m != null && !m.isEmpty()) return m.length() > 80 ? m.substring(0, 80) + "…" : m;
         return t.getClass().getSimpleName();
-    }
-
-    /** 百度 OCR 常见错误码 → 可以直接给用户看的中文提示。 */
-    private static String describeError(int code, String msg) {
-        switch (code) {
-            case 17:
-                return "今天的免费识别额度用完了，明天再试，或去百度智能云开通／购买";
-            case 18:
-                return "请求过于频繁（QPS 超限），等几秒再试";
-            case 6:
-                return "该应用没有手写文字识别权限：去百度智能云 → 文字识别 → 应用列表勾选「手写文字识别」";
-            case 4:
-                return "请求额度已用完或接口受限，去百度智能云控制台看一下";
-            case 110:
-            case 111:
-                return "访问令牌已失效：检查 API Key / Secret Key 是否正确，或稍后重试";
-            case 216200:
-            case 216201:
-            case 216202:
-                return "图片格式或尺寸不符合接口要求：把背景换成「空白」（无底纹）再试";
-            case 282810:
-                return "图片质量太低，识别不出内容：把字写大一点或换空白背景再试";
-            default:
-                return "百度 OCR 返回错误 " + code + (msg.isEmpty() ? "" : "：" + msg);
-        }
     }
 }
