@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
@@ -32,8 +33,10 @@ public final class NoteStore {
     public static final int THUMB_W = 480;
     public static final int THUMB_H = 278;
     public static final int MAX_TITLE = 24;
+    public static final int MAX_FOLDER = 16;
 
     private final File dir;
+    private final File foldersFile;
     private int seq = 0;
 
     public static final class Meta {
@@ -41,12 +44,23 @@ public final class NoteStore {
         public String title = "";
         public long updatedAt;
         public int count;
+        /** 所属文件夹 id；"" = 未分类（根目录）。 */
+        public String folder = "";
+    }
+
+    /** 手稿文件夹（仅分组元数据；手稿本身仍平铺在 notes/ 下）。 */
+    public static final class Folder {
+        public String id = "";
+        public String name = "";
+        public long createdAt;
     }
 
     public static final class NoteData {
         public String id = "";
         public String title = "";
         public long updatedAt;
+        /** 所属文件夹 id；"" = 未分类（根目录）。 */
+        public String folder = "";
         public ArrayList<Ink.Stroke> strokes = new ArrayList<>();
 
         public String tool = "pen";
@@ -85,6 +99,7 @@ public final class NoteStore {
     public NoteStore(Context ctx) {
         dir = new File(ctx.getFilesDir(), "notes");
         if (!dir.exists()) dir.mkdirs();
+        foldersFile = new File(ctx.getFilesDir(), "folders.json");
         Ink.initTextFont(ctx); // 缩略图里的文本对象需要手写楷体
     }
 
@@ -115,6 +130,14 @@ public final class NoteStore {
         return t;
     }
 
+    public static String trimFolderName(String s) {
+        if (s == null) return "新建文件夹";
+        String t = s.replace('\n', ' ').replace('\r', ' ').trim();
+        if (t.isEmpty()) return "新建文件夹";
+        if (t.length() > MAX_FOLDER) t = t.substring(0, MAX_FOLDER).trim();
+        return t;
+    }
+
     public static String formatTime(long ms) {
         Calendar now = Calendar.getInstance();
         Calendar t = Calendar.getInstance();
@@ -129,6 +152,11 @@ public final class NoteStore {
     // ---------- 创建 / 列表 / 读写 ----------
     /** 新建空手稿：标题「手稿 N」（N = 已有最大编号 +1），写入空文件。 */
     public Meta create(float density) {
+        return create(density, "");
+    }
+
+    /** 新建空手稿并放入指定文件夹（folderId 为空或不存在则放未分类）。 */
+    public Meta create(float density, String folderId) {
         NoteData d = new NoteData();
         d.id = genId();
         d.title = nextTitle();
@@ -137,6 +165,9 @@ public final class NoteStore {
         d.vtx = 120f * density;
         d.vty = 96f * density;
         d.fitted = false;
+        String f = folderId == null ? "" : folderId;
+        if (!f.isEmpty() && !folderExists(f)) f = "";
+        d.folder = f;
         write(d);
         return metaOf(d);
     }
@@ -172,6 +203,8 @@ public final class NoteStore {
                     m.id = name.substring(0, name.length() - 5);
                     m.title = trimTitle(o.optString("title", "未命名"));
                     m.updatedAt = o.optLong("updatedAt", f.lastModified());
+                    m.folder = o.optString("folder", "");
+                    if (m.folder == null) m.folder = "";
                     JSONArray strokes = o.optJSONArray("strokes");
                     m.count = strokes == null ? 0 : strokes.length();
                     out.add(m);
@@ -194,6 +227,7 @@ public final class NoteStore {
         m.title = d.title;
         m.updatedAt = d.updatedAt;
         m.count = d.strokes == null ? 0 : d.strokes.size();
+        m.folder = d.folder == null ? "" : d.folder;
         return m;
     }
 
@@ -239,6 +273,7 @@ public final class NoteStore {
         o.put("v", VERSION);
         o.put("title", d.title == null ? "" : d.title);
         o.put("updatedAt", d.updatedAt);
+        o.put("folder", d.folder == null ? "" : d.folder);
         o.put("strokes", Ink.strokesToJson(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes));
         o.put("tool", d.tool == null ? "pen" : d.tool);
 
@@ -284,6 +319,8 @@ public final class NoteStore {
         NoteData d = new NoteData();
         d.title = trimTitle(o.optString("title", "未命名"));
         d.updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
+        d.folder = o.optString("folder", "");
+        if (d.folder == null) d.folder = "";
         d.strokes = Ink.strokesFromJson(o.optJSONArray("strokes"));
         d.tool = o.optString("tool", "pen");
 
@@ -329,34 +366,7 @@ public final class NoteStore {
 
     // ---------- 写入（原子 + 缩略图） ----------
     public void write(NoteData d) {
-        if (d == null || d.id == null || d.id.isEmpty()) return;
-        File tmp = new File(dir, d.id + ".json.tmp");
-        File dst = jsonFile(d.id);
-        try {
-            String json = toJson(d).toString();
-            FileOutputStream fos = new FileOutputStream(tmp);
-            try {
-                fos.write(json.getBytes(StandardCharsets.UTF_8));
-                fos.flush();
-                try {
-                    fos.getFD().sync();
-                } catch (Exception ignored) {
-                }
-            } finally {
-                fos.close();
-            }
-            if (dst.exists()) dst.delete();
-            if (!tmp.renameTo(dst)) {
-                copyFile(tmp, dst);
-                tmp.delete();
-            }
-        } catch (Exception ignored) {
-            try {
-                if (tmp.exists()) tmp.delete();
-            } catch (Exception ignored2) {
-            }
-            return;
-        }
+        if (!writeJsonOnly(d)) return;
         // 缩略图（失败不影响主文件）
         try {
             Bitmap th = Ink.renderThumbnail(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes,
@@ -377,6 +387,39 @@ public final class NoteStore {
                 ttmp.delete();
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** 只原子写手稿 JSON（不动 updatedAt、不重画缩略图）：移动文件夹、改归属等元数据操作用。 */
+    private boolean writeJsonOnly(NoteData d) {
+        if (d == null || d.id == null || d.id.isEmpty()) return false;
+        File tmp = new File(dir, d.id + ".json.tmp");
+        File dst = jsonFile(d.id);
+        try {
+            String json = toJson(d).toString();
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                fos.write(json.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+                try {
+                    fos.getFD().sync();
+                } catch (Exception ignored) {
+                }
+            } finally {
+                fos.close();
+            }
+            if (dst.exists()) dst.delete();
+            if (!tmp.renameTo(dst)) {
+                copyFile(tmp, dst);
+                tmp.delete();
+            }
+            return true;
+        } catch (Exception ignored) {
+            try {
+                if (tmp.exists()) tmp.delete();
+            } catch (Exception ignored2) {
+            }
+            return false;
         }
     }
 
@@ -414,6 +457,11 @@ public final class NoteStore {
      * 分配全新 id，保留标题、全部笔迹、压感、工具设置与视图设置；写入后自动生成缩略图。
      */
     public Meta importJson(String raw, float density) {
+        return importJson(raw, density, "");
+    }
+
+    /** 导入手稿并放入指定文件夹（folderId 为空或不存在则放未分类）。 */
+    public Meta importJson(String raw, float density, String folderId) {
         if (raw == null) return null;
         String t = raw.trim();
         if (t.isEmpty() || !t.startsWith("{")) return null;
@@ -425,6 +473,9 @@ public final class NoteStore {
             NoteData d = fromJson(note);
             d.id = genId();
             d.updatedAt = System.currentTimeMillis();
+            String f = folderId == null ? "" : folderId;
+            if (!f.isEmpty() && !folderExists(f)) f = "";
+            d.folder = f;
             if (d.title == null || d.title.trim().isEmpty()) d.title = "未命名";
             if (d.vs <= 0f) {
                 d.vs = density > 0f ? density : 1f;
@@ -447,6 +498,7 @@ public final class NoteStore {
         n.id = genId();
         n.title = trimTitle(d.title + " 副本");
         n.updatedAt = System.currentTimeMillis();
+        n.folder = d.folder == null ? "" : d.folder;
         n.strokes = new ArrayList<>();
         for (Ink.Stroke s : d.strokes) n.strokes.add(s.copy());
         n.tool = d.tool;
@@ -526,6 +578,192 @@ public final class NoteStore {
         } catch (Throwable ignored) {
         }
         return b;
+    }
+
+    // ---------- 文件夹 ----------
+    /** 列出全部文件夹（按创建时间升序）。 */
+    public List<Folder> listFolders() {
+        ArrayList<Folder> out = new ArrayList<>();
+        if (foldersFile == null || !foldersFile.exists() || foldersFile.length() == 0) return out;
+        String s = readText(foldersFile);
+        if (s == null) return out;
+        try {
+            JSONObject root = new JSONObject(s);
+            JSONArray arr = root.optJSONArray("folders");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Folder f = new Folder();
+                    f.id = o.optString("id", "");
+                    if (f.id.isEmpty()) continue;
+                    f.name = trimFolderName(o.optString("name", "文件夹"));
+                    f.createdAt = o.optLong("createdAt", 0L);
+                    out.add(f);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        Collections.sort(out, new Comparator<Folder>() {
+            @Override
+            public int compare(Folder a, Folder b) {
+                int c = Long.compare(a.createdAt, b.createdAt);
+                return c != 0 ? c : a.id.compareTo(b.id);
+            }
+        });
+        return out;
+    }
+
+    private void saveFolders(List<Folder> fs) {
+        File tmp = new File(foldersFile.getParentFile(), foldersFile.getName() + ".tmp");
+        try {
+            JSONObject root = new JSONObject();
+            root.put("v", 1);
+            JSONArray arr = new JSONArray();
+            for (Folder f : fs) {
+                JSONObject o = new JSONObject();
+                o.put("id", f.id);
+                o.put("name", f.name);
+                o.put("createdAt", f.createdAt);
+                arr.put(o);
+            }
+            root.put("folders", arr);
+            String json = root.toString();
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                fos.write(json.getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+                try {
+                    fos.getFD().sync();
+                } catch (Exception ignored) {
+                }
+            } finally {
+                fos.close();
+            }
+            if (foldersFile.exists()) foldersFile.delete();
+            if (!tmp.renameTo(foldersFile)) {
+                copyFile(tmp, foldersFile);
+                tmp.delete();
+            }
+        } catch (Exception ignored) {
+            try {
+                if (tmp.exists()) tmp.delete();
+            } catch (Exception ignored2) {
+            }
+        }
+    }
+
+    public boolean folderExists(String id) {
+        if (id == null || id.isEmpty()) return false;
+        for (Folder f : listFolders()) {
+            if (id.equals(f.id)) return true;
+        }
+        return false;
+    }
+
+    private String genFolderId() {
+        String id;
+        do {
+            id = "f" + Long.toString(System.currentTimeMillis(), 36)
+                    + Integer.toString((int) (Math.random() * 46656), 36);
+        } while (folderExists(id));
+        return id;
+    }
+
+    private static boolean folderNameExists(List<Folder> fs, String nm, String exceptId) {
+        for (Folder f : fs) {
+            if (f.id.equals(exceptId)) continue;
+            if (f.name.equals(nm)) return true;
+        }
+        return false;
+    }
+
+    /** 同名自动加序号（「笔记 2」「笔记 3」…），长度不超过 MAX_FOLDER。 */
+    private static String uniqueFolderName(List<Folder> fs, String name, String exceptId) {
+        String nm = trimFolderName(name);
+        if (!folderNameExists(fs, nm, exceptId)) return nm;
+        String base = nm;
+        int idx = 2;
+        while (true) {
+            String suffix = " " + idx;
+            int maxBase = Math.max(1, MAX_FOLDER - suffix.length());
+            nm = (base.length() > maxBase ? base.substring(0, maxBase).trim() : base) + suffix;
+            if (!folderNameExists(fs, nm, exceptId)) return nm;
+            idx++;
+        }
+    }
+
+    /** 新建文件夹（重名自动加序号）。 */
+    public Folder createFolder(String name) {
+        List<Folder> fs = listFolders();
+        Folder f = new Folder();
+        f.id = genFolderId();
+        f.name = uniqueFolderName(fs, name, null);
+        f.createdAt = System.currentTimeMillis();
+        fs.add(f);
+        saveFolders(fs);
+        return f;
+    }
+
+    /** 重命名文件夹（重名自动加序号）。 */
+    public Folder renameFolder(String id, String name) {
+        if (id == null || id.isEmpty()) return null;
+        List<Folder> fs = listFolders();
+        Folder hit = null;
+        for (Folder f : fs) {
+            if (f.id.equals(id)) {
+                hit = f;
+                break;
+            }
+        }
+        if (hit == null) return null;
+        hit.name = uniqueFolderName(fs, name, id);
+        saveFolders(fs);
+        return hit;
+    }
+
+    /** 删除文件夹：里面手稿保留并移到未分类（根目录），不删任何手稿。 */
+    public boolean deleteFolder(String id) {
+        if (id == null || id.isEmpty()) return false;
+        List<Folder> fs = listFolders();
+        boolean found = false;
+        for (int i = fs.size() - 1; i >= 0; i--) {
+            if (fs.get(i).id.equals(id)) {
+                fs.remove(i);
+                found = true;
+            }
+        }
+        if (!found) return false;
+        for (Meta m : list()) {
+            if (id.equals(m.folder)) moveNote(m.id, "");
+        }
+        saveFolders(fs);
+        return true;
+    }
+
+    /** 把手稿移到指定文件夹（folderId 空 = 未分类）；目标不存在或本就在该文件夹返回 false。 */
+    public boolean moveNote(String id, String folderId) {
+        if (id == null || id.isEmpty()) return false;
+        String target = folderId == null ? "" : folderId;
+        if (!target.isEmpty() && !folderExists(target)) return false;
+        NoteData d = read(id);
+        if (d == null) return false;
+        String cur = d.folder == null ? "" : d.folder;
+        if (target.equals(cur)) return false;
+        d.folder = target;
+        return writeJsonOnly(d);
+    }
+
+    /** 批量移动手稿；返回实际改变了归属的手稿数。 */
+    public int moveNotes(Collection<String> ids, String folderId) {
+        if (ids == null || ids.isEmpty()) return 0;
+        String target = folderId == null ? "" : folderId;
+        if (!target.isEmpty() && !folderExists(target)) return 0;
+        int n = 0;
+        for (String id : ids) {
+            if (moveNote(id, target)) n++;
+        }
+        return n;
     }
 
     // ---------- 旧版存档迁移 ----------

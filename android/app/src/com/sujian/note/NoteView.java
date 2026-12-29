@@ -77,6 +77,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     // ---------- 状态（lock 保护） ----------
     public String noteId = "";
     public String noteTitle = "";
+    /** 当前手稿所属文件夹 id（保存时原样写回，避免覆盖掉移动文件夹的结果）。 */
+    private String noteFolder = "";
     public long updatedAt;
     private ArrayList<Ink.Stroke> strokes = new ArrayList<>();
     private int tool = TOOL_PEN;
@@ -2251,6 +2253,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         NoteStore.NoteData d = new NoteStore.NoteData();
         d.id = noteId;
         d.title = noteTitle;
+        d.folder = noteFolder == null ? "" : noteFolder;
         d.updatedAt = updatedAt;
         d.strokes = new ArrayList<>(strokes.size());
         for (Ink.Stroke s : strokes) d.strokes.add(s.copy());
@@ -2390,6 +2393,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         synchronized (lock) {
             noteId = n.id == null ? "" : n.id;
             noteTitle = n.title == null ? "" : n.title;
+            noteFolder = n.folder == null ? "" : n.folder;
             updatedAt = n.updatedAt > 0 ? n.updatedAt : System.currentTimeMillis();
             strokes = new ArrayList<>(n.strokes == null ? new ArrayList<Ink.Stroke>() : n.strokes);
             tool = toolFromName(n.tool);

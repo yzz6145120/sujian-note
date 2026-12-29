@@ -110,6 +110,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private LinearLayout libTopNormal;
     private TextView libDoneBtn;
     private LinearLayout libBatchBar;
+    private HorizontalScrollView libFolderScroll;
+    private LinearLayout libFolderBar;
+    private TextView emptyTitleTv, emptyDescTv, emptyBtnTv;
+    /** 当前文件夹筛选：null = 全部手稿；"" = 未分类；其它 = 文件夹 id。 */
+    private String libFolder = null;
     private boolean libSelectMode = false;
     private final LinkedHashSet<String> libSel = new LinkedHashSet<>();
     private static final int REQ_IMPORT = 4201;
@@ -427,8 +432,22 @@ public class MainActivity extends Activity implements NoteView.Listener {
         libScroll = new ScrollView(this);
         libScroll.setVerticalScrollBarEnabled(false);
         libScroll.setClipToPadding(false);
-        libScroll.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 100f), Ui.dpi(this, 24f), Ui.dpi(this, 36f));
+        libScroll.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 142f), Ui.dpi(this, 24f), Ui.dpi(this, 36f));
         libraryOverlay.addView(libScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 文件夹筛选条：横向滚动，位于标题下方（全部 / 未分类 / 各文件夹 / ＋ 文件夹）
+        libFolderScroll = new HorizontalScrollView(this);
+        libFolderScroll.setHorizontalScrollBarEnabled(false);
+        libFolderScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        libFolderScroll.setClipToPadding(false);
+        libFolderScroll.setPadding(Ui.dpi(this, 24f), 0, Ui.dpi(this, 24f), 0);
+        libFolderBar = new LinearLayout(this);
+        libFolderBar.setOrientation(LinearLayout.HORIZONTAL);
+        libFolderBar.setGravity(Gravity.CENTER_VERTICAL);
+        libFolderScroll.addView(libFolderBar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 34f)));
+        FrameLayout.LayoutParams fblp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dpi(this, 34f), Gravity.TOP);
+        fblp.topMargin = Ui.dpi(this, 92f);
+        libraryOverlay.addView(libFolderScroll, fblp);
 
         grid = new FlowGrid(this, Ui.dp(this, 14f), Ui.dpi(this, 196f));
         libScroll.addView(grid, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -517,32 +536,34 @@ public class MainActivity extends Activity implements NoteView.Listener {
         elp.gravity = Gravity.CENTER;
         libraryOverlay.addView(emptyGuide, elp);
 
-        TextView et = new TextView(this);
-        et.setText("还没有手稿");
-        et.setTextSize(26f);
-        et.setTypeface(Ui.serifBold());
-        et.setTextColor(Ui.TEXT_MAIN);
-        emptyGuide.addView(et);
+        emptyTitleTv = new TextView(this);
+        emptyTitleTv.setText("还没有手稿");
+        emptyTitleTv.setTextSize(26f);
+        emptyTitleTv.setTypeface(Ui.serifBold());
+        emptyTitleTv.setTextColor(Ui.TEXT_MAIN);
+        emptyTitleTv.setGravity(Gravity.CENTER_HORIZONTAL);
+        emptyGuide.addView(emptyTitleTv);
 
-        TextView ed = new TextView(this);
-        ed.setText("落笔即是纸。新建一本手稿，开始你的书写。");
-        ed.setTextSize(13f);
-        ed.setTextColor(Ui.TEXT_SUB);
+        emptyDescTv = new TextView(this);
+        emptyDescTv.setText("落笔即是纸。新建一本手稿，开始你的书写。");
+        emptyDescTv.setTextSize(13f);
+        emptyDescTv.setTextColor(Ui.TEXT_SUB);
+        emptyDescTv.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams edlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         edlp.topMargin = Ui.dpi(this, 10f);
-        emptyGuide.addView(ed, edlp);
+        emptyGuide.addView(emptyDescTv, edlp);
 
-        TextView eb = new TextView(this);
-        eb.setText("新建第一本");
-        eb.setTextSize(13f);
-        eb.setTypeface(Ui.medium());
-        eb.setTextColor(Color.WHITE);
-        eb.setBackground(Ui.accent(this));
-        eb.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 11f), Ui.dpi(this, 24f), Ui.dpi(this, 11f));
+        emptyBtnTv = new TextView(this);
+        emptyBtnTv.setText("新建第一本");
+        emptyBtnTv.setTextSize(13f);
+        emptyBtnTv.setTypeface(Ui.medium());
+        emptyBtnTv.setTextColor(Color.WHITE);
+        emptyBtnTv.setBackground(Ui.accent(this));
+        emptyBtnTv.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 11f), Ui.dpi(this, 24f), Ui.dpi(this, 11f));
         LinearLayout.LayoutParams eblp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         eblp.topMargin = Ui.dpi(this, 22f);
-        emptyGuide.addView(eb, eblp);
-        eb.setOnClickListener(new View.OnClickListener() {
+        emptyGuide.addView(emptyBtnTv, eblp);
+        emptyBtnTv.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 createNote();
@@ -597,7 +618,24 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     private void refreshLibrary() {
-        List<NoteStore.Meta> list = store.list();
+        List<NoteStore.Meta> all = store.list();
+        List<NoteStore.Folder> folders = store.listFolders();
+        Set<String> folderIds = new HashSet<>();
+        for (NoteStore.Folder f : folders) folderIds.add(f.id);
+        // 指向已不存在文件夹的归属视为未分类
+        for (NoteStore.Meta m : all) {
+            if (m.folder != null && !m.folder.isEmpty() && !folderIds.contains(m.folder)) m.folder = "";
+        }
+        if (libFolder != null && !libFolder.isEmpty() && !folderIds.contains(libFolder)) libFolder = null;
+        List<NoteStore.Meta> list = new ArrayList<>();
+        if (libFolder == null) {
+            list.addAll(all);
+        } else {
+            for (NoteStore.Meta m : all) {
+                String mf = m.folder == null ? "" : m.folder;
+                if (mf.equals(libFolder)) list.add(m);
+            }
+        }
         if (libSelectMode) {
             Set<String> valid = new HashSet<>();
             for (NoteStore.Meta m : list) valid.add(m.id);
@@ -607,21 +645,43 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 libSel.clear();
             }
         }
+        String folderName = null;
+        if (libFolder != null && !libFolder.isEmpty()) folderName = folderNameOf(folders, libFolder);
         if (libCount != null) {
-            libCount.setText(libSelectMode
-                    ? ("已选 " + libSel.size() + " / " + list.size() + " 份 · 批量管理")
-                    : (list.size() + " 份手稿 · 本地保存"));
+            if (libSelectMode) {
+                libCount.setText("已选 " + libSel.size() + " / " + list.size() + " 份 · 批量管理");
+            } else if (libFolder == null) {
+                libCount.setText(all.size() + " 份手稿" + (folders.isEmpty() ? "" : " · " + folders.size() + " 个文件夹") + " · 本地保存");
+            } else {
+                libCount.setText("文件夹 · " + (libFolder.isEmpty() ? "未分类" : (folderName != null ? folderName : "未分类"))
+                        + " · " + list.size() + " 份手稿");
+            }
         }
         if (libTopNormal != null) libTopNormal.setVisibility(libSelectMode ? View.GONE : View.VISIBLE);
         if (libDoneBtn != null) libDoneBtn.setVisibility(libSelectMode ? View.VISIBLE : View.GONE);
         if (libBatchBar != null) libBatchBar.setVisibility(libSelectMode && !list.isEmpty() ? View.VISIBLE : View.GONE);
-        if (libScroll != null) libScroll.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 100f),
+        if (libScroll != null) libScroll.setPadding(Ui.dpi(this, 24f), Ui.dpi(this, 142f),
                 Ui.dpi(this, 24f), libSelectMode ? Ui.dpi(this, 104f) : Ui.dpi(this, 36f));
         if (libSelectMode) rebuildLibBatchBar();
+        rebuildLibFolderBar(all, folders);
         grid.removeAllViews();
         if (list.isEmpty()) {
             grid.setVisibility(View.GONE);
             emptyGuide.setVisibility(View.VISIBLE);
+            if (libFolder != null && !libFolder.isEmpty()) {
+                String nm = folderName == null ? "文件夹" : folderName;
+                emptyTitleTv.setText("「" + nm + "」还是空的");
+                emptyDescTv.setText("在这里新建的手稿会放进这个文件夹，也可以把别处的手稿移过来。");
+                emptyBtnTv.setText("在这里新建");
+            } else if (all.isEmpty()) {
+                emptyTitleTv.setText("还没有手稿");
+                emptyDescTv.setText("落笔即是纸。新建一本手稿，开始你的书写。");
+                emptyBtnTv.setText("新建第一本");
+            } else {
+                emptyTitleTv.setText("未分类里还没有手稿");
+                emptyDescTv.setText("其他手稿都在文件夹里；也可以把别处的手稿移到未分类。");
+                emptyBtnTv.setText("新建未分类手稿");
+            }
             return;
         }
         grid.setVisibility(View.VISIBLE);
@@ -633,8 +693,297 @@ public class MainActivity extends Activity implements NoteView.Listener {
         int cols = Math.max(1, (avail + gap) / (minCard + gap));
         int cardW = (avail - (cols - 1) * gap) / cols;
         for (NoteStore.Meta m : list) {
-            grid.addView(makeCard(m, cardW));
+            grid.addView(makeCard(m, cardW, folders));
         }
+    }
+
+    private static String folderNameOf(List<NoteStore.Folder> folders, String id) {
+        if (id == null || id.isEmpty() || folders == null) return null;
+        for (NoteStore.Folder f : folders) {
+            if (id.equals(f.id)) return f.name;
+        }
+        return null;
+    }
+
+    /** 当前文件夹视图下可见的手稿（全选 / 批量操作用）。 */
+    private List<NoteStore.Meta> visibleNotes() {
+        List<NoteStore.Meta> all = store.list();
+        Set<String> ids = new HashSet<>();
+        for (NoteStore.Folder f : store.listFolders()) ids.add(f.id);
+        List<NoteStore.Meta> out = new ArrayList<>();
+        for (NoteStore.Meta m : all) {
+            String mf = (m.folder == null || !ids.contains(m.folder)) ? "" : m.folder;
+            if (libFolder == null || libFolder.equals(mf)) out.add(m);
+        }
+        return out;
+    }
+
+    /** 当前视图新建 / 导入手稿应落入的文件夹（全部或未分类视图都放未分类）。 */
+    private String targetFolderForNew() {
+        return (libFolder != null && !libFolder.isEmpty()) ? libFolder : "";
+    }
+
+    // ---------- 文件夹筛选条与管理 ----------
+    private void rebuildLibFolderBar(List<NoteStore.Meta> all, List<NoteStore.Folder> folders) {
+        if (libFolderBar == null) return;
+        libFolderBar.removeAllViews();
+        final int nAll = all.size();
+        int nRoot = 0;
+        for (NoteStore.Meta m : all) {
+            if (m.folder == null || m.folder.isEmpty()) nRoot++;
+        }
+        libFolderBar.addView(folderChip("全部 " + nAll, libFolder == null, new Runnable() {
+            @Override
+            public void run() {
+                libFolder = null;
+                refreshLibrary();
+            }
+        }, null));
+        libFolderBar.addView(folderChip("未分类 " + nRoot, libFolder != null && libFolder.isEmpty(), new Runnable() {
+            @Override
+            public void run() {
+                libFolder = "";
+                refreshLibrary();
+            }
+        }, null));
+        for (final NoteStore.Folder f : folders) {
+            int cnt = 0;
+            for (NoteStore.Meta m : all) {
+                if (f.id.equals(m.folder)) cnt++;
+            }
+            libFolderBar.addView(folderChip(f.name + " " + cnt, f.id.equals(libFolder), new Runnable() {
+                @Override
+                public void run() {
+                    libFolder = f.id;
+                    refreshLibrary();
+                }
+            }, new Runnable() {
+                @Override
+                public void run() {
+                    showFolderActions(f);
+                }
+            }));
+        }
+        libFolderBar.addView(folderChip("＋ 文件夹", false, new Runnable() {
+            @Override
+            public void run() {
+                showNewFolderDialog();
+            }
+        }, null));
+    }
+
+    private TextView folderChip(String label, boolean selected, final Runnable onClick, final Runnable onLongClick) {
+        TextView b = new TextView(this);
+        b.setText(label);
+        b.setTextSize(12f);
+        b.setTypeface(Ui.medium());
+        b.setTextColor(selected ? Color.WHITE : Ui.TEXT_MAIN);
+        b.setGravity(Gravity.CENTER);
+        b.setSingleLine(true);
+        b.setEllipsize(TextUtils.TruncateAt.END);
+        b.setMaxWidth(Ui.dpi(this, 150f));
+        b.setPadding(Ui.dpi(this, 13f), 0, Ui.dpi(this, 13f), 0);
+        b.setBackground(selected ? Ui.accent(this)
+                : Ui.rrStroke(0x14FFFFFF, 999f * d, 0x33FFFFFF, 1f * d));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dpi(this, 30f));
+        lp.rightMargin = Ui.dpi(this, 8f);
+        b.setLayoutParams(lp);
+        b.setClickable(true);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onClick.run();
+            }
+        });
+        if (onLongClick != null) {
+            b.setLongClickable(true);
+            b.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    onLongClick.run();
+                    return true;
+                }
+            });
+        }
+        return b;
+    }
+
+    private void showNewFolderDialog() {
+        showInputDialog("新建文件夹", "", NoteStore.MAX_FOLDER, new StrCb() {
+            @Override
+            public void on(String s) {
+                NoteStore.Folder f = store.createFolder(s);
+                libFolder = f.id;
+                refreshLibrary();
+                toast("已新建文件夹「" + f.name + "」");
+            }
+        });
+    }
+
+    private void showRenameFolderDialog(final NoteStore.Folder f) {
+        showInputDialog("重命名文件夹", f.name, NoteStore.MAX_FOLDER, new StrCb() {
+            @Override
+            public void on(String s) {
+                NoteStore.Folder r = store.renameFolder(f.id, s);
+                refreshLibrary();
+                toast("已重命名为「" + (r != null ? r.name : s) + "」");
+            }
+        });
+    }
+
+    private void showFolderActions(final NoteStore.Folder f) {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text(f.name, 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        t.setMaxLines(1);
+        t.setEllipsize(TextUtils.TruncateAt.END);
+        box.addView(t);
+        final int cnt = countInFolder(f.id);
+        TextView sub = text(cnt + " 份手稿 · 长按文件夹标签可再次管理", 11f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dpi(this, 3f);
+        slp.bottomMargin = Ui.dpi(this, 10f);
+        box.addView(sub, slp);
+        box.addView(actionRow(R.drawable.ic_folder, 0xFFF6F1E6, "打开此文件夹", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                libFolder = f.id;
+                refreshLibrary();
+            }
+        }));
+        box.addView(actionRow(R.drawable.ic_pen, 0xFFF6F1E6, "重命名", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                showRenameFolderDialog(f);
+            }
+        }));
+        box.addView(actionRow(R.drawable.ic_trash, 0xFFE0563F, "删除文件夹", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                showConfirm("删除文件夹", "「" + f.name + "」将被删除"
+                        + (cnt > 0 ? "，里面的 " + cnt + " 份手稿会保留并移到「未分类」。" : "。"), "删除", true, new Runnable() {
+                    @Override
+                    public void run() {
+                        store.deleteFolder(f.id);
+                        if (f.id.equals(libFolder)) libFolder = null;
+                        refreshLibrary();
+                        toast("已删除文件夹「" + f.name + "」");
+                    }
+                });
+            }
+        }));
+        presentPanel(dl, box, 300f);
+    }
+
+    private int countInFolder(String folderId) {
+        int n = 0;
+        for (NoteStore.Meta m : store.list()) {
+            if (folderId != null && folderId.equals(m.folder)) n++;
+        }
+        return n;
+    }
+
+    /** 移动到文件夹选择面板：未分类 + 各文件夹 + 新建文件夹（点选即移动）。 */
+    private void showMovePicker(final List<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout box = panelBox();
+        TextView t = text(ids.size() > 1 ? "移动 " + ids.size() + " 份手稿" : "移动到文件夹", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+        String cur = "";
+        if (ids.size() == 1) {
+            NoteStore.NoteData nd = store.read(ids.get(0));
+            if (nd != null && nd.folder != null) cur = nd.folder;
+        }
+        final String curFolder = cur;
+        final List<NoteStore.Folder> folders = store.listFolders();
+        TextView sub = text("选择目标文件夹（点选即移动）", 11f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dpi(this, 3f);
+        slp.bottomMargin = Ui.dpi(this, 8f);
+        box.addView(sub, slp);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        int rows = folders.size() + 2;
+        int hDp = (int) Math.min(300f, rows * 44f + 6f);
+        box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dpi(this, hDp)));
+
+        list.addView(moveRow("未分类（根目录）", curFolder.isEmpty(), new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                doMoveNotes(ids, "", "未分类");
+            }
+        }));
+        for (final NoteStore.Folder f : folders) {
+            list.addView(moveRow(f.name, f.id.equals(curFolder), new Runnable() {
+                @Override
+                public void run() {
+                    dl.dismiss();
+                    doMoveNotes(ids, f.id, "「" + f.name + "」");
+                }
+            }));
+        }
+        list.addView(moveRow("＋ 新建文件夹…", false, new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                showInputDialog("新建文件夹", "", NoteStore.MAX_FOLDER, new StrCb() {
+                    @Override
+                    public void on(String s) {
+                        NoteStore.Folder f = store.createFolder(s);
+                        doMoveNotes(ids, f.id, "「" + f.name + "」");
+                    }
+                });
+            }
+        }));
+        presentPanel(dl, box, 330f);
+    }
+
+    private LinearLayout moveRow(String label, boolean current, final Runnable onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dpi(this, 11f), 0, Ui.dpi(this, 11f));
+        ImageView iv = iconView(current ? R.drawable.ic_check : R.drawable.ic_folder,
+                current ? 0xFFF06A4A : 0xFFCFC9BD, 16f);
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(Ui.dpi(this, 16f), Ui.dpi(this, 16f));
+        ilp.rightMargin = Ui.dpi(this, 10f);
+        row.addView(iv, ilp);
+        TextView tv = text(label, 13.5f, current ? 0xFFF6F1E6 : 0xFFCFC9BD);
+        tv.setMaxLines(1);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        row.addView(tv);
+        row.setClickable(true);
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onClick.run();
+            }
+        });
+        return row;
+    }
+
+    private void doMoveNotes(List<String> ids, String folderId, String targetLabel) {
+        int n = store.moveNotes(ids, folderId);
+        if (libSelectMode) {
+            libSelectMode = false;
+            libSel.clear();
+        }
+        refreshLibrary();
+        if (n > 0) toast("已移动 " + n + " 份手稿到" + targetLabel);
+        else toast("手稿已经在该文件夹里");
     }
 
     // =====================================================================
@@ -663,7 +1012,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private void rebuildLibBatchBar() {
         if (libBatchBar == null) return;
         libBatchBar.removeAllViews();
-        final List<NoteStore.Meta> list = store.list();
+        final List<NoteStore.Meta> list = visibleNotes();
         final boolean all = !list.isEmpty() && libSel.size() >= list.size();
         libBatchBar.addView(selAction(R.drawable.ic_check, all ? "取消全选" : "全选", new Runnable() {
             @Override
@@ -687,6 +1036,12 @@ public class MainActivity extends Activity implements NoteView.Listener {
             @Override
             public void run() {
                 batchDuplicateSelected();
+            }
+        }));
+        libBatchBar.addView(selAction(R.drawable.ic_folder, "移动", new Runnable() {
+            @Override
+            public void run() {
+                batchMoveSelected();
             }
         }));
         libBatchBar.addView(selAction(R.drawable.ic_trash, "删除", new Runnable() {
@@ -720,6 +1075,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
         toast(n > 0 ? "已批量复制 " + n + " 份手稿" : "复制失败");
     }
 
+    private void batchMoveSelected() {
+        if (libSel.isEmpty()) {
+            toast("请先选择手稿");
+            return;
+        }
+        showMovePicker(new ArrayList<>(libSel));
+    }
+
     private void batchDeleteSelected() {
         if (libSel.isEmpty()) {
             toast("请先选择手稿");
@@ -747,7 +1110,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         showExportPicker(MODE_BATCH, null, new ArrayList<>(libSel));
     }
 
-    private View makeCard(final NoteStore.Meta m, int cardWpx) {
+    private View makeCard(final NoteStore.Meta m, int cardWpx, List<NoteStore.Folder> folders) {
         final boolean selected = libSelectMode && libSel.contains(m.id);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -838,8 +1201,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
         card.addView(tt);
 
         TextView st = new TextView(this);
-        st.setText(NoteStore.formatTime(m.updatedAt) + " · " + m.count + " 笔");
+        String loc = "";
+        if (libFolder == null && m.folder != null && !m.folder.isEmpty()) {
+            String fn = folderNameOf(folders, m.folder);
+            if (fn != null) loc = " · " + fn;
+        }
+        st.setText(NoteStore.formatTime(m.updatedAt) + " · " + m.count + " 笔" + loc);
         st.setTextSize(11.5f);
+        st.setMaxLines(1);
+        st.setEllipsize(TextUtils.TruncateAt.END);
         st.setTextColor(0xFF7A7366);
         st.setPadding(Ui.dpi(this, 12f), Ui.dpi(this, 3f), Ui.dpi(this, 12f), Ui.dpi(this, 12f));
         card.addView(st);
@@ -863,7 +1233,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     private void createNote() {
-        NoteStore.Meta m = store.create(d);
+        NoteStore.Meta m = store.create(d, targetFolderForNew());
         if (m == null) {
             toast("新建手稿失败");
             return;
@@ -907,6 +1277,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 NoteStore.Meta r = store.duplicate(m.id);
                 refreshLibrary();
                 toast(r == null ? "复制失败" : "已复制为「" + r.title + "」");
+            }
+        }));
+        box.addView(actionRow(R.drawable.ic_folder, 0xFFF6F1E6, "移动到文件夹…", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                showMovePicker(Collections.singletonList(m.id));
             }
         }));
         box.addView(actionRow(R.drawable.ic_download, 0xFFF6F1E6, "导出…", new Runnable() {
@@ -2376,10 +2753,20 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     private void showRenameDialog(String initial, final StrCb cb) {
+        showInputDialog("重命名手稿", initial, NoteStore.MAX_TITLE, new StrCb() {
+            @Override
+            public void on(String s) {
+                cb.on(NoteStore.trimTitle(s));
+            }
+        });
+    }
+
+    /** 通用单行输入对话框（重命名手稿 / 新建、重命名文件夹共用）。 */
+    private void showInputDialog(String titleText, String initial, int maxLen, final StrCb cb) {
         final Dialog dl = new Dialog(this);
         dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
         LinearLayout box = panelBox();
-        TextView title = text("重命名手稿", 16f, Ui.TEXT_MAIN);
+        TextView title = text(titleText, 16f, Ui.TEXT_MAIN);
         title.setTypeface(Ui.serifBold());
         box.addView(title);
 
@@ -2389,7 +2776,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         et.setSelection(et.getText().length());
         et.setTextSize(14f);
         et.setTextColor(Ui.TEXT_MAIN);
-        et.setFilters(new InputFilter[]{new InputFilter.LengthFilter(NoteStore.MAX_TITLE)});
+        et.setFilters(new InputFilter[]{new InputFilter.LengthFilter(maxLen)});
         et.setInputType(InputType.TYPE_CLASS_TEXT);
         et.setBackground(Ui.rrStroke(0x1FFFFFFF, 10f * d, 0x33FFFFFF, 1f * d));
         et.setPadding(Ui.dpi(this, 12f), Ui.dpi(this, 9f), Ui.dpi(this, 12f), Ui.dpi(this, 9f));
@@ -2400,8 +2787,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         box.addView(dialogButtons(dl, "确定", new Runnable() {
             @Override
             public void run() {
-                String t = NoteStore.trimTitle(et.getText().toString());
-                cb.on(t);
+                cb.on(et.getText().toString().trim());
             }
         }));
         presentPanel(dl, box, 340f);
@@ -2525,6 +2911,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "【菜单 ⋯】\n"
                 + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 纸张·背景 / 缩放与适应 /\n"
                 + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 停笔逐行美化 / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "【手稿库与文件夹】\n"
+                + "· 手稿库标题下方是文件夹筛选条：全部 / 未分类 / 各文件夹（带手稿数）/ ＋ 文件夹\n"
+                + "· 点「＋ 文件夹」新建文件夹（自动进入该文件夹）；点任意文件夹标签只看里面的手稿；点「全部」看全部手稿并显示所属文件夹\n"
+                + "· 长按文件夹标签 → 打开此文件夹 / 重命名 / 删除文件夹（删除文件夹只删分组，里面的手稿会保留并移到「未分类」）\n"
+                + "· 在某个文件夹里新建手稿 / 导入备份时，新手稿自动放进该文件夹；在「全部」或「未分类」下新建则放未分类\n"
+                + "· 卡片右上角「⋯」→「移动到文件夹…」可把单份手稿移到任意文件夹或新建文件夹；长按卡片 / 点「选择」进入批量管理后也可批量「移动」\n"
+                + "· 在文件夹里按返回键先回到「全部手稿」，再按一次才退出应用\n\n"
                 + "【导出格式】\n"
                 + "· 菜单「导出…」、手稿卡片「导出…」或手稿库批量「导出…」选择格式：\n"
                 + "  PNG（无损位图）/ JPG（有损小体积）/ WebP（高压缩比）→ 图片/素笺\n"
@@ -3356,7 +3749,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.8.0 · 本地保存 · 不联网 · 停笔美化 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.9.0 · 本地保存 · 不联网 · 文件夹 / 停笔美化 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
@@ -4445,6 +4838,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
             uris.add(data.getData());
         }
         if (uris.isEmpty()) return;
+        final String targetFolder = targetFolderForNew();
         toast("正在导入 " + uris.size() + " 份手稿…");
         new Thread(new Runnable() {
             @Override
@@ -4453,7 +4847,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 int fail = 0;
                 for (Uri u : uris) {
                     String txt = readUriText(u);
-                    NoteStore.Meta m = txt == null ? null : store.importJson(txt, d);
+                    NoteStore.Meta m = txt == null ? null : store.importJson(txt, d, targetFolder);
                     if (m != null) ok++;
                     else fail++;
                 }
@@ -4503,6 +4897,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
     public void onBackPressed() {
         if (libSelectMode) {
             exitLibSelect();
+            return;
+        }
+        if (!inEditor && libFolder != null) {
+            libFolder = null;
+            refreshLibrary();
             return;
         }
         if (inEditor) {
