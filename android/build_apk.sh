@@ -57,7 +57,7 @@ echo "==> 2/6 aapt2 link（含 assets：OCR 模型与词典、手写楷体字体
     --java "$BUILD/gen" \
     "$BUILD/res.zip" \
     --min-sdk-version 29 --target-sdk-version 35 \
-    --version-code 191 --version-name 1.9.1 \
+    --version-code 192 --version-name 1.9.2 \
     --auto-add-overlay
 
 echo "==> 3/6 javac (source/target 8)"

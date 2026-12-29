@@ -3516,23 +3516,37 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     band = Math.max(band, th * 1.3f);
                 }
             }
-            ArrayList<Ink.Stroke> cand = new ArrayList<>();
-            float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
+            // 先收集行带内全部普通笔迹，再经异常笔画过滤剔除超限 / 离群笔画（误触长线、离群杂点）：
+            // 与便签引擎一致，只有过滤后的笔画参与位图渲染与笔画识别，避免把整行带偏。
+            ArrayList<Ink.Stroke> bandStrokes = new ArrayList<>();
+            ArrayList<float[]> bandBoxes = new ArrayList<>();
             for (Ink.Stroke st : strokes) {
                 if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
                 Ink.pointBBox(st, sb);
                 float cy = (sb[1] + sb[3]) * 0.5f;
                 if (cy < acy - band || cy > acy + band) continue;
-                cand.add(st);
-                if (sb[0] < x0) x0 = sb[0];
-                if (sb[1] < y0) y0 = sb[1];
-                if (sb[2] > x1) x1 = sb[2];
-                if (sb[3] > y1) y1 = sb[3];
+                bandStrokes.add(st);
+                bandBoxes.add(new float[]{sb[0], sb[1], sb[2], sb[3]});
+            }
+            AbnormalStrokeFilter.Result af = AbnormalStrokeFilter.filter(
+                    bandBoxes.toArray(new float[0][]), band * 1.6f);
+            ArrayList<Ink.Stroke> cand = new ArrayList<>();
+            float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
+            for (int i = 0; i < bandStrokes.size(); i++) {
+                if (!af.keep[i]) continue;
+                float[] bb = bandBoxes.get(i);
+                cand.add(bandStrokes.get(i));
+                if (bb[0] < x0) x0 = bb[0];
+                if (bb[1] < y0) y0 = bb[1];
+                if (bb[2] > x1) x1 = bb[2];
+                if (bb[3] > y1) y1 = bb[3];
             }
             if (cand.isEmpty()) {
                 hudOcrDueAt = 0;
                 hudOcrStage = "跳过";
-                hudOcrInfo = "行带内没有普通笔迹";
+                hudOcrInfo = af.removed > 0
+                        ? "行带内只有异常笔画（已滤除 " + af.removed + " 笔）"
+                        : "行带内没有普通笔迹";
                 return;
             }
             float pad = 16f;
@@ -3549,9 +3563,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             hudOcrDueAt = 0;
             hudOcrStage = "识别中";
             hudOcrInfo = "行带 " + Math.round(x1 - x0) + "×" + Math.round(y1 - y0)
-                    + " · 候选 " + cand.size() + " 笔 · 位图 " + frame.bmp.getWidth() + "×" + frame.bmp.getHeight()
+                    + " · 候选 " + cand.size() + " 笔"
+                    + (af.removed > 0 ? "（滤除异常 " + af.removed + " 笔）" : "")
+                    + " · 位图 " + frame.bmp.getWidth() + "×" + frame.bmp.getHeight()
                     + (cursive ? " · 连笔档" : " · 标准档");
-            Log.d(TAG, "autoBeautify start frame=" + frame.bmp.getWidth() + "x" + frame.bmp.getHeight());
+            Log.d(TAG, "autoBeautify start frame=" + frame.bmp.getWidth() + "x" + frame.bmp.getHeight()
+                    + " strokes=" + cand.size() + " removedAbnormal=" + af.removed);
         }
         try {
             ensureAutoOcrExec().submit(new Runnable() {
