@@ -207,7 +207,7 @@ public final class HandwritingOcr {
         }
     }
 
-    /** 后台预热：提前把模型和 ONNX 会话加载好，第一次停笔美化不用再等模型加载。 */
+    /** 后台预热：提前把模型和 ONNX 会话加载好，第一次侧键识别不用再等模型加载。 */
     public static void warmUp(final Context ctx) {
         if (ctx == null) return;
         if (isReady()) return;

@@ -95,9 +95,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int paperStyle = Ink.PAPER_RULED;
     private String paperColor = Ink.PAPER_DEFAULT;
     private boolean shapeSnap = true;      // 停笔图形规整
-    private boolean autoBeautify = false;  // 停笔逐行美化（自动识别替换）
+    private boolean btnOcr = true;         // 笔侧键单击：识别并转换最近写完的一句（默认开）
     private boolean cursiveOcr = false;    // 连笔 / 草书识别（宽容档参数）
-    private float autoConfThreshold = NoteStore.AUTO_CONF_DEFAULT; // 停笔美化：低于此置信度不自动转换
+    private float autoConfThreshold = NoteStore.AUTO_CONF_DEFAULT; // 侧键识别：低于此置信度不转换、保留手写
 
     // ---------- 相机（lock 保护） ----------
     private float vs, vtx, vty;
@@ -119,9 +119,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean penEraseMode;
     private float lastSx, lastSy, pSmooth;
 
-    // 手写笔侧键（按钮）：按住书写=临时橡皮；悬空单击=画笔/橡皮切换；双击=画笔红/黑互切（荧光笔换色）
+    // 手写笔侧键（按钮）：按住书写=临时橡皮；悬空单击=识别并转换最近写完的一句（不再切工具 / 换色）
     private static final String TAG = "SujianStylus";
-    private static final long BTN_DBL_MS = 360;   // 双击判定窗口 & 单击延迟
     private static final long BTN_LONG_MS = 600;  // 超过视为长按，不当作点击
     private static final long BTN_DEDUPE_MS = 70; // 同一次按键的重复上报去重
     // OPPO Pencil 3 的 BLE HID 按键上报 Linux KEY_F21 → Android 16+ KEYCODE_F21 = 334
@@ -133,7 +132,6 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean btnConsumed;    // 本次按键已用于擦除，抬起时不当作点击
     private boolean btnKeyDown;
     private long btnKeyDownTime;
-    private boolean btnPendingSingle;
     private long btnLastRawTime;
     private long btnKeySeenTime;
     private boolean hoverBtnState;
@@ -143,18 +141,6 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private float hoverSx, hoverSy;
     private int hoverTool;
     private int lastInkTool = TOOL_PEN;
-    private final Runnable btnSingleRunnable = new Runnable() {
-        @Override
-        public void run() {
-            synchronized (lock) {
-                if (!btnPendingSingle) return;
-                btnPendingSingle = false;
-                toggleEraserFromButtonLocked();
-                dirty = true;
-                lock.notifyAll();
-            }
-        }
-    };
     private final Path livePath = new Path();
     private final float[] liveCaps = new float[6];
 
@@ -203,8 +189,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean twoTapCand, twoTapCancelled;
     private long twoTapTime;
 
-    // 停笔逐行美化（自动 OCR 替换最新一行）
-    private static final long AUTO_BEAUTIFY_MS = 900L;
+    // 笔侧键识别转换（写完一句后单击笔侧键 → OCR 并替换最新一句）
     /** 识别出来的文字字号 / 手写实际笔画宽度（世界单位）：中号笔常见宽度约 2.9 → 字号约 55。 */
     private static final float FS_PER_STROKE_W = 19f;
     private boolean autoRunning;
@@ -299,7 +284,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         this.vsMin = Ink.ZOOM_MIN * density;
         this.vsMax = Ink.ZOOM_MAX * density;
         Ink.initTextFont(ctx); // 手写楷体（识别替换用），尽早加载
-        HandwritingOcr.warmUp(ctx); // 后台预热本地识别引擎，第一次停笔美化不用等模型加载
+        HandwritingOcr.warmUp(ctx); // 后台预热本地识别引擎，第一次侧键识别不用等模型加载
         this.holder = getHolder();
         this.holder.addCallback(this);
         this.saveExec = Executors.newSingleThreadExecutor(r -> {
@@ -929,7 +914,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 || keyCode == KC_F21 || keyCode == KC_F22 || keyCode == KC_F23 || keyCode == KC_F24;
     }
 
-    /** 由 Activity.dispatchKeyEvent 转发：侧键按下/松开（悬空单击、双击换色、按住书写擦除）。 */
+    /** 由 Activity.dispatchKeyEvent 转发：侧键按下/松开（悬空单击=识别并转换、按住书写=临时橡皮）。 */
     public boolean onStylusButtonKey(int keyCode, KeyEvent ev) {
         if (!isStylusButtonKey(keyCode)) return false;
         int act = ev.getAction();
@@ -1082,50 +1067,26 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return super.onGenericMotionEvent(ev);
     }
 
-    /** 单击与双击的统一判定（需持有 lock）。 */
+    /** 侧键单击（悬空、未用于擦除、非长按）：识别并转换最近写完的一句（需持有 lock）。 */
     private void handleBtnClickLocked(long now) {
         if (btnLastRawTime != 0 && now - btnLastRawTime < BTN_DEDUPE_MS) return;
         btnLastRawTime = now;
-        if (btnPendingSingle) {
-            btnPendingSingle = false;
-            mainH.removeCallbacks(btnSingleRunnable);
-            btnDoubleActionLocked();
-            return;
-        }
-        btnPendingSingle = true;
-        mainH.postDelayed(btnSingleRunnable, BTN_DBL_MS);
+        triggerBtnOcrLocked();
     }
 
-    /**
-     * 侧键双击：画笔在红 / 黑之间切换；若当前是橡皮 / 选择，先切回画笔再切换；
-     * 荧光笔保持原有逻辑（切到上一个荧光色）。
-     */
-    private void btnDoubleActionLocked() {
-        if (tool == TOOL_HL) {
-            String next = Ink.prevPaletteColor(false, hlColor);
-            hlColor = next;
-            markUnsavedLocked();
-            scheduleSaveLocked();
-            fireTool();
-            toastLocked("荧光笔颜色 · " + Ink.colorLabel(next));
-            hapticLocked(6);
-            dirty = true;
-            lock.notifyAll();
+    /** 单击笔侧键：把最近写完的一句交给本地识别并替换成楷体（置信度低于阈值则保留手写）。需持有 lock。 */
+    private void triggerBtnOcrLocked() {
+        if (!btnOcr) {
+            toastLocked("笔侧键识别转换已关闭（菜单可重新开启）");
             return;
         }
-        if (tool != TOOL_PEN) setToolLocked(TOOL_PEN);
-        String black = Ink.PEN_COLORS[0];
-        String red = Ink.PEN_COLORS[1];
-        boolean isRed = red.equalsIgnoreCase(penColor);
-        String next = isRed ? black : red;
-        penColor = next;
-        markUnsavedLocked();
-        scheduleSaveLocked();
-        fireTool();
-        toastLocked("画笔颜色 · " + Ink.colorLabel(next));
+        if (penDown || erasing || btnTempErase) return;
+        if (lastInkStrokeId < 0) {
+            toastLocked("先写一句话，再单击笔侧键识别转换");
+            return;
+        }
         hapticLocked(6);
-        dirty = true;
-        lock.notifyAll();
+        onAutoBeautifyFire();
     }
 
     /** 书写途中按住侧键：收尾当前正在写的笔迹并切入「临时橡皮」，从当前笔尖位置开始擦（需持有 lock）。 */
@@ -1150,24 +1111,6 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         eraseAtPoint(eraseLastWx, eraseLastWy);
         hapticLocked(3);
         fireTool();
-        dirty = true;
-        lock.notifyAll();
-    }
-
-    /** 侧键单击：在「画笔/荧光笔」与「橡皮」之间切换（需持有 lock）。 */
-    private void toggleEraserFromButtonLocked() {
-        if (tool == TOOL_ERASER) {
-            int back = (lastInkTool == TOOL_HL) ? TOOL_HL : TOOL_PEN;
-            setToolLocked(back);
-            toastLocked("侧键 · " + (back == TOOL_HL ? "荧光笔" : "画笔"));
-        } else {
-            if (tool == TOOL_PEN || tool == TOOL_HL) lastInkTool = tool;
-            setToolLocked(TOOL_ERASER);
-            toastLocked("侧键 · 橡皮");
-        }
-        markUnsavedLocked();
-        scheduleSaveLocked();
-        hapticLocked(6);
         dirty = true;
         lock.notifyAll();
     }
@@ -1638,7 +1581,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 markUnsavedLocked();
                 scheduleSaveLocked();
                 notifyContentLocked();
-                scheduleAutoBeautifyLocked();
+                armBtnOcrLocked();
             }
             live = null;
         }
@@ -2272,7 +2215,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         d.powerSave = powerSave;
         d.hudVisible = hudVisible;
         d.shapeSnap = shapeSnap;
-        d.autoBeautify = autoBeautify;
+        d.btnOcr = btnOcr;
         d.cursiveOcr = cursiveOcr;
         d.autoConfThreshold = autoConfThreshold;
         d.paperStyle = paperStyle;
@@ -2415,7 +2358,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             powerSave = n.powerSave;
             hudVisible = n.hudVisible;
             shapeSnap = n.shapeSnap;
-            autoBeautify = n.autoBeautify;
+            btnOcr = n.btnOcr;
             cursiveOcr = n.cursiveOcr;
             autoConfThreshold = NoteStore.clampAutoConf(n.autoConfThreshold);
             lastInkStrokeId = -1;
@@ -2444,7 +2387,6 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             penEraseMode = false;
             btnTempErase = false;
             btnConsumed = false;
-            btnPendingSingle = false;
             btnKeyDown = false;
             btnLastRawTime = 0;
             hoverBtnState = false;
@@ -2460,7 +2402,6 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             closureCand = false;
             cooldownUntil = 0;
             pendingSnap = null;
-            mainH.removeCallbacks(btnSingleRunnable);
             cancelSelInteractionLocked();
             resetFingersLocked();
             layersDirty = true;
@@ -2996,7 +2937,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return applyOcrList(frame, res.lineList);
     }
 
-    /** 只替换给定的这几行识别结果（停笔美化按锚点行过滤后调用）。 */
+    /** 只替换给定的这几行识别结果（按锚点行过滤后调用）。 */
     private int applyOcrList(OcrFrame frame, List<HandwritingOcr.Line> lineList) {
         if (frame == null || lineList == null || lineList.isEmpty()) return 0;
         int placed;
@@ -3218,7 +3159,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return true;
     }
 
-    // ---------- 文本对象编辑 / 图形规整 / 停笔逐行美化 ----------
+    // ---------- 文本对象编辑 / 图形规整 / 笔侧键识别转换 ----------
 
     /** 找出世界坐标 (wx, wy) 命中的最上层文本对象（墨迹框外扩 8dp）；没有返回 null。需持有 lock。 */
     private Ink.Stroke textAtLocked(float wx, float wy) {
@@ -3330,32 +3271,33 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
-    public boolean isAutoBeautify() {
+    public boolean isBtnOcr() {
         synchronized (lock) {
-            return autoBeautify;
+            return btnOcr;
         }
     }
 
-    public void setAutoBeautify(boolean on) {
+    public void setBtnOcr(boolean on) {
         synchronized (lock) {
-            autoBeautify = on;
+            btnOcr = on;
             cancelAutoBeautifyLocked();
             hudOcrIdleLocked();
             markUnsavedLocked();
             scheduleSaveLocked();
         }
-        toastLocked(on ? "停笔逐行美化已开启：写完一行停不到 1 秒，置信 ≥ " + fmtThr(autoConfThreshold)
-                + " 自动替换为楷体，低置信保留手写" : "停笔逐行美化已关闭");
+        toastLocked(on ? "笔侧键识别转换已开启：写完一句后单击笔侧键 → 识别并转换为楷体（置信 ≥ "
+                + fmtThr(autoConfThreshold) + " 才替换，低置信保留手写）"
+                : "笔侧键识别转换已关闭：写完不自动转换，单击侧键也不再识别");
     }
 
-    /** 停笔逐行美化：低置信不自动转换的阈值（0.50–0.95，默认 0.75）。 */
+    /** 笔侧键识别转换：低置信不转换的阈值（0.50–0.95，默认 0.75）。 */
     public float getAutoConfThreshold() {
         synchronized (lock) {
             return autoConfThreshold;
         }
     }
 
-    /** 设置低置信阈值（自动吸附到 0.05 步长）；低于它的识别行停笔时不转换、保留手写。 */
+    /** 设置低置信阈值（自动吸附到 0.05 步长）；低于它的识别行不转换、保留手写。 */
     public void setAutoConfThreshold(float thr) {
         thr = NoteStore.clampAutoConf(thr);
         synchronized (lock) {
@@ -3363,9 +3305,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             autoConfThreshold = thr;
             if (!autoRunning && (hudOcrDueAt == 0)
                     && ("待机".equals(hudOcrStage) || "完成".equals(hudOcrStage) || "低置信".equals(hudOcrStage))) {
-                hudOcrInfo = autoBeautify
-                        ? "已开启 · 停 0.9s 识别 · 置信≥" + fmtThr(thr) + " 才转换"
-                        : "停笔逐行美化 · 关";
+                hudOcrInfo = btnOcr
+                        ? "写完一句后单击笔侧键 → 识别并转换 · 置信≥" + fmtThr(thr) + " 才转换"
+                        : "笔侧键识别转换 · 关";
             }
             markUnsavedLocked();
             scheduleSaveLocked();
@@ -3389,7 +3331,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             markUnsavedLocked();
             scheduleSaveLocked();
             if (hudOcrDueAt == 0 && ("待机".equals(hudOcrStage) || "完成".equals(hudOcrStage))) {
-                hudOcrInfo = (autoBeautify ? "已开启 · " : "") + (on ? "连笔档（宽容切行 / 不切高）" : "标准档");
+                hudOcrInfo = (on ? "连笔档（宽容切行 / 不切高）" : "标准档");
             }
         }
         toastLocked(on ? "连笔 / 草书识别已开启：放宽切行、不切高行、补白更宽、阈值更松、认不出时按词重试"
@@ -3402,7 +3344,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
-    /** 取消已排队的停笔美化（手动整页识别前调用，避免两边同时识别）。 */
+    /** 取消已排队的识别重试并作废正在跑的结果。 */
     public void cancelAutoBeautify() {
         synchronized (lock) {
             cancelAutoBeautifyLocked();
@@ -3416,35 +3358,32 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         hudOcrDueAt = 0;
         if ("等待停笔".equals(hudOcrStage)) {
             hudOcrStage = "待机";
-            hudOcrInfo = autoBeautify ? "已开启 · 等下一笔" : "停笔逐行美化 · 关";
+            hudOcrInfo = btnOcr ? "写完一句后单击笔侧键 → 识别并转换" : "笔侧键识别转换 · 关";
         }
     }
 
-    private void scheduleAutoBeautifyLocked() {
+    private void armBtnOcrLocked() {
         mainH.removeCallbacks(autoBeautifyRunnable);
         autoSeq++;
-        if (!autoBeautify || lastInkStrokeId < 0) {
-            hudOcrDueAt = 0;
-            if (!autoBeautify) {
-                hudOcrStage = "待机";
-                hudOcrInfo = "停笔逐行美化 · 关";
-            } else if ("等待停笔".equals(hudOcrStage)) {
-                hudOcrStage = "待机";
-                hudOcrInfo = "已开启 · 等下一笔普通笔迹";
-            }
-            return;
+        hudOcrDueAt = 0;
+        if (autoRunning) return;
+        if (!btnOcr) {
+            hudOcrStage = "待机";
+            hudOcrInfo = "笔侧键识别转换 · 关";
+        } else if (lastInkStrokeId < 0) {
+            hudOcrStage = "待机";
+            hudOcrInfo = "写完一句后单击笔侧键 → 识别并转换";
+        } else {
+            hudOcrStage = "待机";
+            hudOcrInfo = "写完一句 · 单击笔侧键识别并转换 · 置信≥" + fmtThr(autoConfThreshold);
         }
-        hudOcrDueAt = SystemClock.uptimeMillis() + AUTO_BEAUTIFY_MS;
-        hudOcrStage = "等待停笔";
-        hudOcrInfo = "最新一笔抬起 · 停 0.9s 后识别";
-        mainH.postDelayed(autoBeautifyRunnable, AUTO_BEAUTIFY_MS);
     }
 
     /** 停笔识别回到空闲状态（同时刷新 HUD 字段）。需持有 lock。 */
     private void hudOcrIdleLocked() {
         hudOcrDueAt = 0;
         hudOcrStage = "待机";
-        hudOcrInfo = autoBeautify ? "已开启 · 停 0.9s 识别 · 置信≥" + fmtThr(autoConfThreshold) + " 才转换" : "停笔逐行美化 · 关";
+        hudOcrInfo = btnOcr ? "写完一句后单击笔侧键 → 识别并转换 · 置信≥" + fmtThr(autoConfThreshold) + " 才转换" : "笔侧键识别转换 · 关";
         hudOcrText = "";
         hudOcrFix = "";
         hudOcrTrace = "";
@@ -3457,14 +3396,14 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
-    /** 停笔计时到点：把最新一笔所在的「一行」渲染成墨迹位图，后台本地识别。 */
+    /** 笔侧键单击触发（或等待引擎 120ms 重试）：把最新一笔所在的「一句」渲染成墨迹位图，后台本地识别。 */
     private void onAutoBeautifyFire() {
         final OcrFrame frame;
         final long seq;
         final boolean cursive;
         final List<Ink.Stroke> candOut;
         synchronized (lock) {
-            if (!autoBeautify) {
+            if (!btnOcr) {
                 hudOcrDueAt = 0;
                 return;
             }
@@ -3604,7 +3543,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void finishAutoBeautify(OcrFrame frame, HandwritingOcr.Result res, long seq) {
         synchronized (lock) {
             autoRunning = false;
-            if (!autoBeautify) return;
+            if (!btnOcr) return;
             if (seq != autoSeq) {
                 if (hudOcrDueAt == 0 && "识别中".equals(hudOcrStage)) {
                     hudOcrStage = "已取消";
@@ -3614,16 +3553,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             }
             hudOcrDueAt = 0;
             if (!res.ok) {
-                autoBeautify = false;
                 hudOcrStage = "出错";
                 hudOcrInfo = res.error;
                 hudOcrText = "";
                 hudOcrFix = "";
                 hudOcrTrace = "";
-                markUnsavedLocked();
-                scheduleSaveLocked();
-                toastLocked("停笔美化已自动关闭：" + res.error);
-                fireTool();
+                toastLocked("识别转换失败：" + res.error);
                 return;
             }
             hudOcrCount++;
@@ -3680,7 +3615,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     hudOcrStage = "低置信";
                     hudOcrInfo = "用时 " + res.ms + "ms · 置信 " + fmtThr(lowMin) + " < 阈值 " + fmtThr(thr)
                             + " · 未转换，保留手写";
-                    toastLocked("停笔美化 · 低置信 " + fmtThr(lowMin) + " < 阈值 " + fmtThr(thr) + "，未自动转换 · 保留手写");
+                    toastLocked("侧键识别 · 低置信 " + fmtThr(lowMin) + " < 阈值 " + fmtThr(thr) + "，未转换 · 保留手写");
                 } else {
                     hudOcrStage = "完成";
                     hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未盖住锚点，未替换";
@@ -3689,17 +3624,18 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 return;
             }
             int n = applyOcrList(frame, pass);
+            if (n > 0) lastInkStrokeId = -1; // 这一句已转成文字，等下一句写完再单击侧键
             Log.d(TAG, "autoBeautify done ms=" + res.ms + " lines=" + res.lines + " n=" + n + " blocked=" + lowN);
             if (n > 0) {
                 if (lowN > 0) {
                     hudOcrStage = "低置信";
                     hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行 · 低置信 " + lowN
                             + " 行保留手写（" + fmtThr(lowMin) + " < " + fmtThr(thr) + "）";
-                    toastLocked("停笔美化 · " + n + " 行 → 楷体 · 低置信 " + lowN + " 行保留手写 · 可撤销");
+                    toastLocked("侧键识别 · " + n + " 行 → 楷体 · 低置信 " + lowN + " 行保留手写 · 可撤销");
                 } else {
                     hudOcrStage = "完成";
                     hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行 · 阈值 " + fmtThr(thr);
-                    toastLocked("停笔美化 · " + n + " 行 → 楷体 · 可撤销");
+                    toastLocked("侧键识别 · " + n + " 行 → 楷体 · 可撤销");
                 }
             } else {
                 hudOcrStage = "完成";
@@ -3746,7 +3682,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return sb.toString();
     }
 
-    /** 把指定的一批笔迹按给定世界矩形渲染成白底黑字墨迹位图（停笔逐行美化用）。需持有 lock。 */
+    /** 把指定的一批笔迹按给定世界矩形渲染成白底黑字墨迹位图（识别转换用）。需持有 lock。 */
     private OcrFrame renderOcrInkForLocked(List<Ink.Stroke> only, float x0, float y0, float x1, float y1) {
         float bw = Math.max(1f, x1 - x0), bh = Math.max(1f, y1 - y0);
         float s = Math.min(2f * density, 2000f / Math.max(bw, bh));

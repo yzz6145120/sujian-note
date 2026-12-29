@@ -1954,7 +1954,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         hudHzTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         stats.addView(hudHzTv);
 
-        // 识别 OCR（停笔逐行美化的过程：等待 → 渲染 → 识别中 → 识别文字 / 拼写纠正 / 替换结果）
+        // 识别 OCR（笔侧键识别转换的过程：单击侧键 → 渲染 → 识别中 → 识别文字 / 拼写纠正 / 替换结果）
         View ocrDiv = new View(this);
         ocrDiv.setBackgroundColor(0x281F1E1B);
         LinearLayout.LayoutParams ocrDlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dpi(this, 1f)));
@@ -1978,7 +1978,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         hudOcrStageTv.setMaxWidth(Ui.dpi(this, 130f));
         ro.addView(hudOcrStageTv);
 
-        hudOcrInfoTv = text("停笔逐行美化 · 关", 8.5f, 0xFF8A857A);
+        hudOcrInfoTv = text("写完一句后单击笔侧键 → 识别并转换", 8.5f, 0xFF8A857A);
         hudOcrInfoTv.setMaxLines(2);
         hudOcrInfoTv.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams oilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2132,7 +2132,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         updateHudOcr();
     }
 
-    /** 压感监视面板「识别 OCR」区块：等待停笔倒计时 / 识别中 / 最近一次的文字、拼写纠正与耗时。 */
+    /** 压感监视面板「识别 OCR」区块：待机 / 识别中 / 最近一次的文字、拼写纠正与耗时。 */
     private void updateHudOcr() {
         if (hudOcrStageTv == null || nv == null) return;
         long due = nv.hudOcrDueAt;
@@ -2350,8 +2350,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toolPopupBox.addView(seg, slp);
             }
             TextView tip = text(penTool
-                            ? "按住笔侧键书写 = 临时橡皮 · 悬空单击切橡皮/画笔 · 悬空双击画笔红/黑互切"
-                            : "叠在墨迹上自动正片叠底，不遮字 · 按住笔侧键也可临时橡皮 · 悬空双击更换荧光色",
+                            ? "按住笔侧键书写 = 临时橡皮 · 写完一句悬空单击侧键 = 识别并转换，不按默认不转换"
+                            : "叠在墨迹上自动正片叠底，不遮字 · 按住笔侧键也可临时橡皮 · 悬空单击侧键识别并转换",
                     10f, 0xFF9A958A);
             LinearLayout.LayoutParams tiplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             tiplp.topMargin = Ui.dpi(this, 9f);
@@ -2885,12 +2885,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 屏幕转动手写笔橡皮 = 直接擦除\n\n"
                 + "【手写笔侧键（笔身按钮）】\n"
                 + "· 按住侧键落笔 / 书写中途按下 → 临时橡皮，松开侧键即停（不改工具栏）\n"
-                + "· 悬空单击侧键 → 画笔（或荧光笔）↔ 橡皮 快速切换\n"
-                + "· 悬空双击侧键 → 画笔在红色 / 黑色之间切换（橡皮 / 选择下先切回画笔）；荧光笔切换上一个荧光色\n"
+                + "· 写完一句后悬空单击侧键 → 识别最近写完的一句并转换为楷体（低置信按阈值保留手写）\n"
+                + "· 不按侧键则默认不转换：写完一句手写保持原样，不再停笔自动识别\n"
+                + "· 侧键不再切换橡皮 / 画笔，也不再双击换色\n"
                 + "· OPPO Pencil 3 按键走 KEY_F21（Android 16+ keyCode 334），已兼容 STYLUS_BUTTON_* 与 F21~F24\n"
                 + "· 压感监视面板实时显示收到的信号：「按键 KEY」= 任意 KeyEvent 的 keyCode↓/↑，\n"
                 + "  「侧键 BTN」= MotionEvent 的 buttonState(bs) / 工具类型(tt) 与悬空按键事件\n"
-                + "· 压感监视面板「识别 OCR」区块显示停笔逐行美化的识别过程：等待停笔倒计时（等待 0.42s）→ 识别中（行带大小 / 候选笔数 / 位图尺寸 / 标准档或连笔档）→ 完成（用时 / 识别行数 / 替换行数 / 低置信行数）；下面依次是最近一次识别出的文字（→ 开头）、拼写纠正记录（拼写 he1lo → hello）与逐段过程（#1 0.82 hello · 词典 helo→hello 0.71；× 表示没通过阈值，· 后面是补白 / 词典重排 / 词回退等说明）\n\n"
+                + "· 压感监视面板「识别 OCR」区块显示侧键识别的识别过程：单击侧键 → 识别中（行带大小 / 候选笔数 / 位图尺寸 / 标准档或连笔档）→ 完成（用时 / 识别行数 / 替换行数 / 低置信行数）；下面依次是最近一次识别出的文字（→ 开头）、拼写纠正记录（拼写 he1lo → hello）与逐段过程（#1 0.82 hello · 词典 helo→hello 0.71；× 表示没通过阈值，· 后面是补白 / 词典重排 / 词回退等说明）\n\n"
                 + "【顶部工具坞与二级菜单】\n"
                 + "· 顶部中央 4 个工具键：画笔 / 荧光笔 / 橡皮 / 选择\n"
                 + "· 单击未选中的工具键 → 直接切换到该工具（不弹菜单）\n"
@@ -2911,7 +2912,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 手写笔书写时，手掌与手指全部忽略\n\n"
                 + "【菜单 ⋯】\n"
                 + "工具 / 颜色（含自定义取色）/ 粗细 / 笔锋 / 橡皮模式 / 选区操作 / 纸张·背景 / 缩放与适应 /\n"
-                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 停笔逐行美化 / 清空 / 返回文件列表 / 隐藏界面\n\n"
+                + "压感监视 / 省电 / 重命名 / 导出 / 分享到微信 / 笔侧键识别转换 / 清空 / 返回文件列表 / 隐藏界面\n\n"
                 + "【手稿库与文件夹】\n"
                 + "· 手稿库标题下方是文件夹筛选条：全部 / 未分类 / 各文件夹（带手稿数）/ ＋ 文件夹\n"
                 + "· 点「＋ 文件夹」新建文件夹（自动进入该文件夹）；点任意文件夹标签只看里面的手稿；点「全部」看全部手稿并显示所属文件夹\n"
@@ -2940,18 +2941,19 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 选择模式下（或套索圈中后）双击文字对象 → 弹出输入框直接改字；改完原位更新，清空保存 = 删除，都可撤销\n"
                 + "· 选中文字后快捷条会出现「编辑文字」（与双击等效）；文字同样支持拖动、四角缩放、改色、复制、删除\n"
                 + "· 导出… →「纯文字稿 (.txt)」：只导出文字对象，按视觉行从上到下、行内从左到右拼好，写入 下载/素笺\n"
-                + "· 手写稿想变成文字稿：先开菜单里的「停笔逐行美化」把手写逐行替换为楷体，再按需双击改错字，最后导出 .txt\n\n"
-                + "【停笔逐行美化（自动 · 本地识别）】\n"
-                + "· 菜单 →「停笔逐行美化」开启后：每写完一行（最后一笔抬起算起）停约 1 秒，自动识别这一行并原位替换为手写楷体（霞鹜文楷）\n"
+                + "· 手写稿想变成文字稿：写完一句后单击笔侧键把手写替换为楷体（或逐个替换），再按需双击改错字，最后导出 .txt\n\n"
+                + "【笔侧键识别转换（单击触发 · 本地识别）】\n"
+                + "· 写完一句后单击笔侧键 → 识别最近写完的这一句并原位替换为手写楷体（霞鹜文楷）；不按侧键则默认不转换，手写保持原样（不再停笔自动识别）\n"
+                + "· 菜单 →「笔侧键识别转换」可开关该功能（默认开）；侧键不再切换画笔/橡皮，双击也不再换色\n"
                 + "· 菜单 →「连笔 / 草书识别」：写连笔字反复认不出时打开，切换到宽容档（行合并间隔 0.60 行高、不按谷底切高行、第一遍就带白边、补白 0.30 字高、阈值 0.50、认不出时按词间空白切词逐词识别）；默认关闭，工整手写 / 中文在标准档更准；两档都会做补白重试、词级回退与英文词典约束重排\n"
-                + "· 低置信不自动转换：菜单 →「低置信不转换阈值」滑块可调 0.50–0.95（步长 0.05，默认 0.75）；停笔识别出的行置信度低于该阈值时保留手写、不自动替换，HUD 与提示显示「低置信 x.xx < 阈值 y.yy · 未转换」，识别出的候选文字仍显示在 HUD 里供参考\n"
+                + "· 低置信不转换：菜单 →「低置信不转换阈值」滑块可调 0.50–0.95（步长 0.05，默认 0.75）；侧键识别出的行置信度低于该阈值时保留手写、不替换，HUD 与提示显示「低置信 x.xx < 阈值 y.yy · 未转换」，识别出的候选文字仍显示在 HUD 里供参考\n"
                 + "· 低于 0.55（连笔档 0.50）的结果仍直接视为未识别（不会给出候选文字）；阈值调到 0.50 时相当于全部照常转换（原行为）\n"
                 + "· 引擎是设备本地的 PP-OCRv4 模型，离线识别、不联网、不登录、模型随安装包自带；只认普通笔迹（不看纸纹、不算荧光笔）\n"
-                + "· 取「最新一笔」为锚点，按一整行手写的高度（并参考旁边已识别楷体字的高度）上下取带，同一个字的各笔一起识别；在已识别的字后面接着写也会自动触发\n"
+                + "· 取「最新一笔」为锚点，按一整行手写的高度（并参考旁边已识别楷体字的高度）上下取带，同一个字的各笔一起识别；在已识别的字后面接着写再单击侧键即可继续转换\n"
                 + "· 在已识别文字后面接着写：新字直接接在原有文字后面（或有空隙时单独成段），但沿用那一行的字号与基线，不会大小不一、不会上下浮动\n"                + "· 识别出来的文字大小按「手写笔的粗细」来定：用粗笔写的行替换成较大的楷体、细笔写的行替换成较小的楷体（按这行笔画的实际宽度换算，中号笔约 55 号字；粗笔大约是细笔的两倍）；接着写已识别文字所在的同一行时，仍沿用那一行已有的字号与基线\n"
                 + "· 英文单词拼写检查：识别出的英文会按内置词表（常用词 + 物理/化学/生物/数学学科词 + 英式拼写）纠正形近误认，如 he1lo → hello、l0ve → love、rnorning → morning、recieve → receive；本来就在词表里的词不动，中文 / 数字 / 公式符号不动，表里查不到的专有名词和生僻词保留原样\n"
                 + "· 只替换墨迹框盖住最新一笔的那一行，不会动别的行；认不出 / 在画图时静默保留手写，不弹错误\n"
-                + "· 每次替换单独一步撤销（撤销即恢复该行手写）；识别中又落笔会自动作废这次自动识别\n"
+                + "· 每次替换单独一步撤销（撤销即恢复该行手写）；识别中又落笔会自动作废这次识别\n"
                 + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
                 + "· 公式中的 Δ / α / 上下标和潦草连笔容易认错，认不出时把字写大、写开一点再试\n\n"
                 + "【图形规整】\n"
@@ -3684,15 +3686,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 exportNotesLossless(Collections.singletonList(curId), true);
             }
         }));
-        final boolean autoOn = nv.isAutoBeautify();
-        menuBox.addView(itemRow(R.drawable.ic_ocr, "停笔逐行美化 " + (autoOn ? "· 开" : "· 关"),
-                autoOn ? "写完一行停约 1 秒 → 置信度达标才自动替换成手写楷体 · 低置信保留手写 · 可撤销"
-                        : "点按开启：停笔后自动把刚写的一行替换成楷体文字（低于阈值保留手写）· 可撤销",
+        final boolean btnOcrOn = nv.isBtnOcr();
+        menuBox.addView(itemRow(R.drawable.ic_ocr, "笔侧键识别转换 " + (btnOcrOn ? "· 开" : "· 关"),
+                btnOcrOn ? "写完一句后单击笔侧键 → 本地识别并替换成楷体（置信度低于阈值保留手写）· 不按侧键不转换 · 可撤销"
+                        : "点按开启：写完一句单击笔侧键识别并转换；不按侧键默认保留手写",
                 new Runnable() {
                     @Override
                     public void run() {
                         if (nv == null) return;
-                        nv.setAutoBeautify(!nv.isAutoBeautify());
+                        nv.setBtnOcr(!nv.isBtnOcr());
                         rebuildMenu();
                     }
                 }));
@@ -3752,13 +3754,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.9.1 · 本地保存 · 不联网 · 文件夹 / 停笔美化 / 低置信阈值 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.9.3 · 本地保存 · 不联网 · 文件夹 / 笔侧键识别转换 / 低置信阈值 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
     }
 
-    /** 停笔逐行美化「低置信不自动转换」阈值条：拖动调节 0.50–0.95（步长 0.05），默认 0.75。 */
+    /** 笔侧键识别转换「低置信不转换」阈值条：拖动调节 0.50–0.95（步长 0.05），默认 0.75。 */
     private LinearLayout autoConfThresholdRow() {
         final float cur = nv == null ? NoteStore.AUTO_CONF_DEFAULT : nv.getAutoConfThreshold();
         LinearLayout col = new LinearLayout(this);
@@ -3797,7 +3799,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         TextView lo = text(String.format(Locale.US, "%.2f", NoteStore.AUTO_CONF_MIN), 9.5f, 0xFF9A958A);
         lo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
         br.addView(lo);
-        TextView tip = text("低于此值不自动转换 · 保留手写", 9.5f, 0xFF9A958A);
+        TextView tip = text("低于此值不转换 · 保留手写", 9.5f, 0xFF9A958A);
         tip.setGravity(Gravity.CENTER);
         tip.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         br.addView(tip);
@@ -3823,7 +3825,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
             public void onStopTrackingTouch(SeekBar seekBar) {
                 if (nv == null) return;
                 toast("低置信阈值 " + String.format(Locale.US, "%.2f", nv.getAutoConfThreshold())
-                        + "：停笔识别低于此值不自动转换，保留手写");
+                        + "：侧键识别低于此值不转换，保留手写");
             }
         });
         return col;
@@ -4408,7 +4410,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         if (nv == null) return;
         final String text = nv.exportPlainText();
         if (text == null || text.trim().isEmpty()) {
-            toast("没有可导出的文字：先在菜单打开「停笔逐行美化」把笔迹替换成文字，或选中文字编辑后再导出");
+            toast("没有可导出的文字：写完一句后单击笔侧键把笔迹替换成文字，或选中文字编辑后再导出");
             return;
         }
         final String title = curTitle;
@@ -4455,7 +4457,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     @Override
                     public void run() {
                         if (fok <= 0) {
-                            toast("没有可导出的文字：先在手稿里打开「停笔逐行美化」替换成文字，再导出文字稿");
+                            toast("没有可导出的文字：先在手稿里单击笔侧键把笔迹替换成文字，再导出文字稿");
                         } else if (single) {
                             toast("已导出纯文字稿「" + first + "」→ 下载/素笺");
                         } else {

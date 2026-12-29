@@ -35,7 +35,7 @@ public final class NoteStore {
     public static final int MAX_TITLE = 24;
     public static final int MAX_FOLDER = 16;
 
-    /** 停笔逐行美化「低置信不自动转换」阈值：低于它的识别行保留手写、不自动替换。 */
+    /** 笔侧键识别转换「低置信不转换」阈值：低于它的识别行保留手写、不替换。 */
     public static final float AUTO_CONF_MIN = 0.50f;
     public static final float AUTO_CONF_MAX = 0.95f;
     public static final float AUTO_CONF_STEP = 0.05f;
@@ -96,11 +96,11 @@ public final class NoteStore {
         public boolean hudVisible = true;
         /** 停笔后图形规整（直线/矩形/圆椭圆/三角形）。 */
         public boolean shapeSnap = true;
-        /** 停笔逐行美化：写停后自动把该行手写替换为楷体文字。 */
-        public boolean autoBeautify = false;
+        /** 笔侧键识别转换：写完一句后单击笔侧键，把最近写完的一句识别并替换为楷体文字（不按则默认不转换）。 */
+        public boolean btnOcr = true;
         /** 连笔 / 草书识别（宽容档参数：放松切行、不切高行、补白更宽、阈值更松、词级回退）。 */
         public boolean cursiveOcr = false;
-        /** 停笔逐行美化：置信度低于此阈值的行不自动转换（保留手写）。 */
+        /** 笔侧键识别转换：置信度低于此阈值的行不转换（保留手写）。 */
         public float autoConfThreshold = AUTO_CONF_DEFAULT;
 
         // 背景：0 点阵纸 / 1 横格线 / 2 空白 + 背景色（HEX）
@@ -315,7 +315,7 @@ public final class NoteStore {
         o.put("powerSave", d.powerSave);
         o.put("hudVisible", d.hudVisible);
         o.put("shapeSnap", d.shapeSnap);
-        o.put("autoBeautify", d.autoBeautify);
+        o.put("btnOcr", d.btnOcr);
         o.put("cursiveOcr", d.cursiveOcr);
         o.put("autoConfThreshold", Math.round(clampAutoConf(d.autoConfThreshold) * 100f) / 100.0);
 
@@ -365,7 +365,7 @@ public final class NoteStore {
         d.powerSave = o.optBoolean("powerSave", false);
         d.hudVisible = o.optBoolean("hudVisible", true);
         d.shapeSnap = o.optBoolean("shapeSnap", true);
-        d.autoBeautify = o.optBoolean("autoBeautify", false);
+        d.btnOcr = o.optBoolean("btnOcr", true);
         d.cursiveOcr = o.optBoolean("cursiveOcr", false);
         d.autoConfThreshold = clampAutoConf((float) o.optDouble("autoConfThreshold", AUTO_CONF_DEFAULT));
         JSONObject paper = o.optJSONObject("paper");
@@ -533,7 +533,7 @@ public final class NoteStore {
         n.powerSave = d.powerSave;
         n.hudVisible = d.hudVisible;
         n.shapeSnap = d.shapeSnap;
-        n.autoBeautify = d.autoBeautify;
+        n.btnOcr = d.btnOcr;
         n.cursiveOcr = d.cursiveOcr;
         n.autoConfThreshold = clampAutoConf(d.autoConfThreshold);
         n.paperStyle = d.paperStyle;
