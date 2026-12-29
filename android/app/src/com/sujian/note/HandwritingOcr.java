@@ -34,6 +34,11 @@ import java.util.Locale;
  *   补白更宽、阈值更松、整行认不出时按词间空白切词逐词识别。
  * 两档都会做：紧贴裁剪失败后补白边重试；整行认不出时按词切分逐词回退；
  * 低置信英文行走词典约束解码（beam search，只允许拼出内置词表里的词，前缀剪枝）。
+ *
+ * 附带的原始笔迹还会走「笔画序列」模型（整行不切字，直接编码笔迹点序列）：
+ * - 中文行：{@link ZhInkOcr}（encoder/decoder 自回归 + zh ngram LM 融合 beam + 纠错表），
+ *   位图结果低置信 / 质量差时再认并与位图择优；
+ * - 英文行：{@link EnInkOcr}（en_US 模型 + 英文 LM/词表融合 beam），行为不变。
  */
 public final class HandwritingOcr {
     private static final String MODEL_ASSET = "ocr/ch_PP-OCRv4_rec.onnx";
@@ -270,6 +275,16 @@ public final class HandwritingOcr {
                 EnInkOcr.warmUp(ctx);
             } catch (Throwable ignored) {
             }
+            // 语言模型（zh ngram/lexicon/correction 与 en）后台加载：中文纠错、中英 beam 重排用
+            try {
+                LmRank.warmUp(ctx);
+            } catch (Throwable ignored) {
+            }
+            // 中文笔画模型（zh_1 encoder/decoder/aligner）后台加载：中文行再认与位图结果择优
+            try {
+                ZhInkOcr.warmUp(ctx);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -390,6 +405,83 @@ public final class HandwritingOcr {
         return pp;
     }
 
+    /**
+     * 中文行：笔画序列模型（{@link ZhInkOcr}）再认后与位图结果择优。
+     * 位图结果已经「高置信 + 词表覆盖好」时跳过以省时间；否则按「中文质量（词典认识度 + 2–4 字词覆盖率）」先比，
+     * 质量相近再比置信度。笔画模型置信度低于 {@link ZhInkOcr#MIN_CONF} 时不采用。
+     */
+    private static Rec mergeZh(Context ctx, Rec pp, int[] box, float[][] strokesPx) {
+        ZhInkOcr.LineResult zr = ZhInkOcr.recognizeLine(ctx, strokesPx, box);
+        if (zr == null || zr.text.isEmpty() || zr.conf < ZhInkOcr.MIN_CONF) {
+            String why = (zr == null || zr.text.isEmpty())
+                    ? ("失败 " + ZhInkOcr.lastError()) : ("低 " + fmt2(zr.conf) + " " + clip(zr.text));
+            pp.note = (pp.note == null || pp.note.isEmpty()) ? ("ZH " + why) : (pp.note + " · ZH " + why);
+            return pp;
+        }
+        String ztext = zr.text;
+        String extra = zr.note == null || zr.note.isEmpty() ? "" : " · " + zr.note;
+        if (!pp.has()) {
+            // 位图没认出来：笔画模型要么够可信，要么中文质量足够好才采用
+            float q = zhQuality(ztext);
+            if (zr.conf < 0.55f && q < 0.40f) {
+                pp.note = (pp.note == null || pp.note.isEmpty() ? "" : pp.note + " · ")
+                        + "ZH未采用 " + fmt2(zr.conf) + " " + clip(ztext) + extra;
+                return pp;
+            }
+            Rec r = new Rec();
+            r.text = ztext;
+            r.raw = ztext;
+            r.conf = zr.conf;
+            r.low = zr.conf < OK_LINE_CONF;
+            r.note = "ZH " + fmt2(zr.conf) + (pp.raw.isEmpty() ? "" : " ← 位图 " + clip(pp.raw) + "@" + fmt2(pp.conf)) + extra;
+            return r;
+        }
+        // 位图有结果（且不是纯英文行才走到这里）：先比中文质量，再比置信度
+        float qp = zhQuality(pp.text);
+        float qz = zhQuality(ztext);
+        boolean take;
+        if (qz > qp + 0.10f) take = zr.conf >= 0.35f;
+        else if (qp > qz + 0.10f) take = false;
+        else take = zr.conf >= pp.conf + 0.05f;
+        if (take) {
+            Rec r = new Rec();
+            r.text = ztext;
+            r.raw = ztext;
+            r.conf = zr.conf;
+            r.low = zr.conf < OK_LINE_CONF;
+            r.note = "ZH " + fmt2(zr.conf) + " · 位图 " + clip(pp.text) + " " + fmt2(pp.conf) + extra;
+            return r;
+        }
+        pp.note = (pp.note == null || pp.note.isEmpty() ? "" : pp.note + " · ")
+                + "ZH未采用 " + fmt2(zr.conf) + " " + clip(ztext) + extra;
+        return pp;
+    }
+
+    /** 中文结果质量（0–1）：汉字被模型词典认识的比例（0.5）+ 2–4 字词覆盖率（0.5）。 */
+    private static float zhQuality(String s) {
+        if (s == null || s.isEmpty()) return 0f;
+        int cjk = 0, known = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x2E80) continue;
+            cjk++;
+            if (ZhInkOcr.isKnownChar(c)) known++;
+        }
+        if (cjk == 0) return 0f;
+        float knownRatio = known / (float) cjk;
+        float cov = LmRank.isZhReady() ? LmRank.zhWordCoverage(s) : 0.5f;
+        return 0.5f * knownRatio + 0.5f * cov;
+    }
+
+    /** 该行是否值得再跑中文笔画模型：位图结果缺失 / 低置信 / 中文质量差才跑（高置信结果直接保留，省时间）。 */
+    private static boolean needZhCheck(Rec r) {
+        if (!r.has()) return true;
+        if (!hasCjk(r.text)) return false;
+        if (r.low || r.conf < 0.78f) return true;
+        if (!ZhInkOcr.isKnownChar(r.text.charAt(0)) && r.text.charAt(0) >= 0x2E80) return true;
+        return LmRank.isZhReady() && zhQuality(r.text) < 0.25f;
+    }
+
     /** 是否全是内置词表里的英文单词（空格分隔；含数字、符号、未知词或空串都算 false）。 */
     private static boolean isGoodEnglish(String s) {
         if (s == null || s.isEmpty() || !SpellFix.dictReady()) return false;
@@ -454,14 +546,26 @@ public final class HandwritingOcr {
             recs[i] = recBoxes(ink, b[0], b[1], b[2], b[3], mask, W, H, p);
             trace.add(traceOf(i + 1, recs[i]));
         }
-        // 3b) 英文行：用笔画序列模型（EnInkOcr）再认一遍，与位图结果择优（中文行不动）
+        // 3b) 笔画序列模型再认：中文行走 ZhInkOcr、英文行走 EnInkOcr，各自与位图结果择优
         if (strokesPx != null && strokesPx.length > 0) {
             for (int i = 0; i < m; i++) {
                 int[] b = lines.get(i);
-                if (hasCjk(recs[i].text) || hasCjk(recs[i].raw)) continue;
-                Rec merged = mergeEn(ctx, recs[i], b, strokesPx);
-                recs[i] = merged;
-                // 即使保留位图结果（同一对象被写入 EN 诊断 note），也要刷新这一行的过程描述
+                Rec cur = recs[i];
+                boolean cjk = hasCjk(cur.text) || hasCjk(cur.raw);
+                boolean latin = cur.has() && isLatinLine(cur.text);
+                if (cjk) {
+                    if (needZhCheck(cur)) cur = mergeZh(ctx, cur, b, strokesPx);
+                } else if (latin) {
+                    cur = mergeEn(ctx, cur, b, strokesPx);
+                } else {
+                    // 位图没认出或结果是数字/符号：先试中文笔画模型，仍不像中文再按英文再认
+                    if (needZhCheck(cur)) cur = mergeZh(ctx, cur, b, strokesPx);
+                    if (!hasCjk(cur.text) && !hasCjk(cur.raw) && (!cur.has() || isLatinLine(cur.text))) {
+                        cur = mergeEn(ctx, cur, b, strokesPx);
+                    }
+                }
+                recs[i] = cur;
+                // 即使保留位图结果（同一对象被写入 ZH/EN 诊断 note），也要刷新这一行的过程描述
                 trace.set(i, traceOf(i + 1, recs[i]));
             }
         }

@@ -28,8 +28,9 @@ import java.util.Map;
  * en_US_dictionary.txt，159 个字符类，含大小写字母、数字、常用符号，不含空格）。
  *
  * 模型结构（encoder → 自回归注意力 decoder）：
- * - 输入 [1, T, 3]：按笔迹先后顺序的点增量 [dx/scale, dy/scale, penUp]，每笔首点增量记 0，
- *   每笔末点 penUp = 1，其余 0；T 为该词（或该段）的点数。
+ * - 输入 [1, T, 3]：按笔迹先后顺序的点增量 [dx/scale, dy/scale, penUp]，差分不跨笔画重置
+ *   （只有整条 trace 首点增量为 0，之后每笔首点是上一笔末点→本笔首点的跳变），每笔末点 penUp = 1；
+ *   T 为该词（或该段）的点数。
  * - encoder 输出 [1, T/4, 256] 两个上下文特征 + [1, 128] 初始隐状态；
  * - decoder 每步输入上一 token、encoder 两路特征、隐状态、attention past，输出 159 类概率（softmax，和为 1）
  *   与下一步隐状态 / past；token 0 为结束符。
@@ -373,12 +374,16 @@ final class EnInkOcr {
         float conf = best.conf;
         String note = null;
 
-        // 2) 贪心结果不是词表词：词典前缀约束 beam search 再试一次
+        // 2) 贪心结果不是词表词（或语言模型平均分明显偏低）：LM + 词表前缀约束 beam search 再试一次
         boolean lettersOnly = isLettersOnly(text);
-        if (lettersOnly && SpellFix.dictReady() && !SpellFix.isKnownWord(text.toLowerCase(Locale.ROOT))) {
+        boolean lmReady = LmRank.isEnReady();
+        boolean lexReady = lmReady || SpellFix.dictReady();
+        boolean badWord = lexReady && !isKnownEn(text.toLowerCase(Locale.ROOT));
+        if (!badWord && lmReady && lettersOnly && avgLmRank(text) < -3.2f) badWord = true;
+        if (lettersOnly && lexReady && badWord) {
             BeamResult hr = beamWord(word, base * bestMult[0]);
             if (hr != null && !hr.text.isEmpty()) {
-                float margin = 0.25f; // 允许词典约束后的平均对数概率比贪心低一点
+                float margin = 0.35f; // 允许 LM+词表约束后的联合平均分比贪心低一点
                 if (hr.score >= best.score - margin) {
                     String bt = applyCase(text, hr.text);
                     if (!bt.equalsIgnoreCase(text)) note = "词典 " + clip(text) + "→" + clip(bt) + " " + fmt2(hr.conf);
@@ -459,17 +464,19 @@ final class EnInkOcr {
 
     private static final class BNode {
         final StringBuilder sb;
-        final float score;   // 全步（含结束符）log 概率累加：用于排序
+        final float score;   // 全步（含结束符、含 LM 权重的联合分）累加：用于排序
         final double emitLog; // 非结束符 token 的 log 概率累加：用于算置信度
+        final float combSum;  // 非结束符 token 的联合分累加（(1-w)logP + w·rank）
         final int emit;
         final int tok;
         final float[] state;
         final float[] past;
 
-        BNode(StringBuilder sb, float score, double emitLog, int emit, int tok, float[] state, float[] past) {
+        BNode(StringBuilder sb, float score, double emitLog, float combSum, int emit, int tok, float[] state, float[] past) {
             this.sb = sb;
             this.score = score;
             this.emitLog = emitLog;
+            this.combSum = combSum;
             this.emit = emit;
             this.tok = tok;
             this.state = state;
@@ -483,8 +490,11 @@ final class EnInkOcr {
             EncOut eo = encode(word, scale);
             po = eo.po;
             ctxT = eo.ctx;
+            float w = LmRank.W_EN;
+            boolean useLm = LmRank.isEnReady();
+            boolean useLex = useLm || SpellFix.dictReady();
             List<BNode> beams = new ArrayList<>();
-            beams.add(new BNode(new StringBuilder(), 0f, 0d, 0, 0, eo.dense.clone(), new float[eo.tp]));
+            beams.add(new BNode(new StringBuilder(), 0f, 0d, 0f, 0, 0, eo.dense.clone(), new float[eo.tp]));
             List<BNode> finished = new ArrayList<>();
             for (int step = 0; step < MAX_LEN && !beams.isEmpty(); step++) {
                 List<BNode> next = new ArrayList<>();
@@ -518,7 +528,7 @@ final class EnInkOcr {
                         if (pc < 1e-5f) continue;
                         float lpc = (float) Math.log(pc);
                         if (c == 0) {
-                            finished.add(new BNode(b.sb, b.score + lpc, b.emitLog, b.emit, c, s.state, s.past));
+                            finished.add(new BNode(b.sb, b.score + (1f - w) * lpc, b.emitLog, b.combSum, b.emit, c, s.state, s.past));
                             continue;
                         }
                         String cs = tokenOf(c);
@@ -532,16 +542,16 @@ final class EnInkOcr {
                             if (lc >= 'a' && lc <= 'z') {
                                 String nw = cur + lc;
                                 if (nw.length() > 20) continue;
-                                if (!SpellFix.isPrefix(nw)) continue;
-                                next.add(new BNode(new StringBuilder(b.sb).append(ch), b.score + lpc, b.emitLog + lpc, b.emit + 1, c, s.state, s.past));
+                                if (useLex && !isPrefixEn(nw)) continue;
+                                next.add(lmNode(b, ch, cur, lpc, c, s, w, useLm));
                             }
                             // 非字母字符（数字、符号）：不再受词表约束，直接展开
                             else {
-                                next.add(new BNode(new StringBuilder(b.sb).append(ch), b.score + lpc, b.emitLog + lpc, b.emit + 1, c, s.state, s.past));
+                                next.add(lmNode(b, ch, cur, lpc, c, s, w, useLm));
                             }
                         } else {
                             if (cur.length() >= 20) continue;
-                            next.add(new BNode(new StringBuilder(b.sb).append(ch), b.score + lpc, b.emitLog + lpc, b.emit + 1, c, s.state, s.past));
+                            next.add(lmNode(b, ch, cur, lpc, c, s, w, useLm));
                         }
                     }
                 }
@@ -561,17 +571,18 @@ final class EnInkOcr {
                 if (f.emit <= 0) continue;
                 String t = f.sb.toString();
                 float avg = f.emit > 0 ? (float) (f.emitLog / f.emit) : 0f;
+                float combAvg = f.emit > 0 ? f.combSum / f.emit : 0f;
                 if (any == null || f.score > any.score) {
                     any = new BeamResult();
                     any.text = t;
-                    any.score = avg;
+                    any.score = combAvg;
                     any.conf = (float) Math.exp(avg);
                 }
-                if (isLettersOnly(t) && SpellFix.isKnownWord(t.toLowerCase(Locale.ROOT))) {
+                if (isLettersOnly(t) && isKnownEn(t.toLowerCase(Locale.ROOT))) {
                     if (best == null || f.score > best.score) {
                         best = new BeamResult();
                         best.text = t;
-                        best.score = avg;
+                        best.score = combAvg;
                         best.conf = (float) Math.exp(avg);
                     }
                 }
@@ -583,6 +594,37 @@ final class EnInkOcr {
             closeQuietly(po);
             closeQuietly(ctxT);
         }
+    }
+
+    /** 扩展一个 token：联合分 = (1-w)·logP_token + w·rank(前缀+新字符)。 */
+    private static BNode lmNode(BNode b, char ch, String cur, float lpc, int c, Step s, float w, boolean useLm) {
+        float comb;
+        if (useLm) {
+            float lm = LmRank.rankEn(cur + ch);
+            comb = (1f - w) * lpc + w * lm;
+        } else {
+            comb = lpc;
+        }
+        return new BNode(new StringBuilder(b.sb).append(ch), b.score + comb, b.emitLog + lpc, b.combSum + comb,
+                b.emit + 1, c, s.state, s.past);
+    }
+
+    private static boolean isKnownEn(String lower) {
+        if (LmRank.isEnReady()) return LmRank.enKnown(lower);
+        return SpellFix.dictReady() && SpellFix.isKnownWord(lower);
+    }
+
+    private static boolean isPrefixEn(String lower) {
+        if (LmRank.isEnReady()) return LmRank.enIsPrefix(lower);
+        return !SpellFix.dictReady() || SpellFix.isPrefix(lower);
+    }
+
+    /** 贪心结果的平均 LM 分（每字符 rank 平均）；语言包未就绪返回 0。 */
+    private static float avgLmRank(String text) {
+        if (!LmRank.isEnReady() || text == null || text.isEmpty()) return 0f;
+        float sum = 0f;
+        for (int i = 0; i < text.length(); i++) sum += LmRank.rankEn(text.substring(0, i + 1));
+        return sum / text.length();
     }
 
     // ---------- 编码 / 解码单步 ----------
@@ -600,19 +642,24 @@ final class EnInkOcr {
         float[] past;
     }
 
-    /** 构造 [dx/scale, dy/scale, penUp] 特征并跑 encoder。 */
+    /**
+     * 构造 [dx/scale, dy/scale, penUp] 特征并跑 encoder。
+     *
+     * 差分不跨笔画重置（与官方 libsjk.so FUN_0040dd18 一致）：只有整条 trace 的第一个点 dx=dy=0，
+     * 之后每笔首点写的是「上一笔末点 → 本笔首点」的跳变；penUp 仍在每笔末点置 1。
+     */
     private static EncOut encode(float[][] word, float scale) throws Exception {
         int T = 0;
         for (int i = 0; i < word.length; i++) T += word[i].length / 3;
         float[] feats = new float[T * 3];
         int p = 0;
+        float px = 0f, py = 0f;
         for (int i = 0; i < word.length; i++) {
             float[] s = word[i];
             int pn = s.length / 3;
-            float px = 0f, py = 0f;
             for (int k = 0; k < pn; k++) {
                 float x = s[k * 3], y = s[k * 3 + 1];
-                if (k > 0) {
+                if (p > 0) {
                     feats[p] = (x - px) / scale;
                     feats[p + 1] = (y - py) / scale;
                 }

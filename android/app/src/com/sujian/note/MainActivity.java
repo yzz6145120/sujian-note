@@ -3356,7 +3356,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.7.0 · 本地保存 · 不联网 · 停笔美化 / 连笔识别 / 英文笔画识别 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.8.0 · 本地保存 · 不联网 · 停笔美化 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
