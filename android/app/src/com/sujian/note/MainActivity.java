@@ -45,6 +45,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Space;
 import android.widget.TextView;
 
@@ -2155,7 +2156,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         hudOcrCache = cacheKey;
         hudOcrStageTv.setText(stage);
         boolean hot = waiting || "识别中".equals(stage) || "等待引擎".equals(stage);
-        boolean fail = "出错".equals(stage) || "未识别".equals(stage) || "跳过".equals(stage);
+        boolean fail = "出错".equals(stage) || "未识别".equals(stage) || "跳过".equals(stage) || "低置信".equals(stage);
         hudOcrStageTv.setTextColor(hot ? Ui.ACCENT : (fail ? 0xFF9A958A : Ui.TEXT_MAIN));
         hudOcrInfoTv.setText(info);
         if (text == null || text.isEmpty()) {
@@ -2943,7 +2944,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "【停笔逐行美化（自动 · 本地识别）】\n"
                 + "· 菜单 →「停笔逐行美化」开启后：每写完一行（最后一笔抬起算起）停约 1 秒，自动识别这一行并原位替换为手写楷体（霞鹜文楷）\n"
                 + "· 菜单 →「连笔 / 草书识别」：写连笔字反复认不出时打开，切换到宽容档（行合并间隔 0.60 行高、不按谷底切高行、第一遍就带白边、补白 0.30 字高、阈值 0.50、认不出时按词间空白切词逐词识别）；默认关闭，工整手写 / 中文在标准档更准；两档都会做补白重试、词级回退与英文词典约束重排\n"
-                + "· 低置信：置信度在 0.55–0.75 之间照常替换为楷体，但提示「低置信，请核对」，可随时撤销或双击改字；低于 0.55（连笔档 0.50）保留手写原样不替换\n"
+                + "· 低置信不自动转换：菜单 →「低置信不转换阈值」滑块可调 0.50–0.95（步长 0.05，默认 0.75）；停笔识别出的行置信度低于该阈值时保留手写、不自动替换，HUD 与提示显示「低置信 x.xx < 阈值 y.yy · 未转换」，识别出的候选文字仍显示在 HUD 里供参考\n"
+                + "· 低于 0.55（连笔档 0.50）的结果仍直接视为未识别（不会给出候选文字）；阈值调到 0.50 时相当于全部照常转换（原行为）\n"
                 + "· 引擎是设备本地的 PP-OCRv4 模型，离线识别、不联网、不登录、模型随安装包自带；只认普通笔迹（不看纸纹、不算荧光笔）\n"
                 + "· 取「最新一笔」为锚点，按一整行手写的高度（并参考旁边已识别楷体字的高度）上下取带，同一个字的各笔一起识别；在已识别的字后面接着写也会自动触发\n"
                 + "· 在已识别文字后面接着写：新字直接接在原有文字后面（或有空隙时单独成段），但沿用那一行的字号与基线，不会大小不一、不会上下浮动\n"                + "· 识别出来的文字大小按「手写笔的粗细」来定：用粗笔写的行替换成较大的楷体、细笔写的行替换成较小的楷体（按这行笔画的实际宽度换算，中号笔约 55 号字；粗笔大约是细笔的两倍）；接着写已识别文字所在的同一行时，仍沿用那一行已有的字号与基线\n"
@@ -3684,8 +3686,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
         final boolean autoOn = nv.isAutoBeautify();
         menuBox.addView(itemRow(R.drawable.ic_ocr, "停笔逐行美化 " + (autoOn ? "· 开" : "· 关"),
-                autoOn ? "写完一行停约 1 秒 → 自动识别并替换成手写楷体 · 可撤销"
-                        : "点按开启：停笔后自动把刚写的一行替换成楷体文字 · 可撤销",
+                autoOn ? "写完一行停约 1 秒 → 置信度达标才自动替换成手写楷体 · 低置信保留手写 · 可撤销"
+                        : "点按开启：停笔后自动把刚写的一行替换成楷体文字（低于阈值保留手写）· 可撤销",
                 new Runnable() {
                     @Override
                     public void run() {
@@ -3694,6 +3696,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                         rebuildMenu();
                     }
                 }));
+        menuBox.addView(autoConfThresholdRow());
         final boolean cursiveOn = nv.isCursiveOcr();
         menuBox.addView(itemRow(R.drawable.ic_ocr, "连笔 / 草书识别 " + (cursiveOn ? "· 开" : "· 关"),
                 cursiveOn ? "宽容档：放松切行、不切高行、补白更宽、阈值更松、认不出时按词重试"
@@ -3749,10 +3752,81 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.9.0 · 本地保存 · 不联网 · 文件夹 / 停笔美化 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.9.1 · 本地保存 · 不联网 · 文件夹 / 停笔美化 / 低置信阈值 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
+    }
+
+    /** 停笔逐行美化「低置信不自动转换」阈值条：拖动调节 0.50–0.95（步长 0.05），默认 0.75。 */
+    private LinearLayout autoConfThresholdRow() {
+        final float cur = nv == null ? NoteStore.AUTO_CONF_DEFAULT : nv.getAutoConfThreshold();
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(Ui.dpi(this, 2f), Ui.dpi(this, 1f), Ui.dpi(this, 2f), Ui.dpi(this, 2f));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = Ui.dpi(this, 2f);
+        clp.bottomMargin = Ui.dpi(this, 4f);
+        col.setLayoutParams(clp);
+
+        LinearLayout hr = new LinearLayout(this);
+        hr.setOrientation(LinearLayout.HORIZONTAL);
+        hr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = text("低置信不转换阈值", 12.5f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.medium());
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hr.addView(t);
+        final TextView val = text(String.format(Locale.US, "%.2f", cur), 12.5f, Ui.ACCENT);
+        val.setTypeface(Ui.medium());
+        hr.addView(val);
+        col.addView(hr);
+
+        final SeekBar sb = new SeekBar(this);
+        sb.setMax(Math.round((NoteStore.AUTO_CONF_MAX - NoteStore.AUTO_CONF_MIN) / NoteStore.AUTO_CONF_STEP));
+        sb.setProgress(Math.round((cur - NoteStore.AUTO_CONF_MIN) / NoteStore.AUTO_CONF_STEP));
+        sb.setProgressTintList(Ui.tint(Ui.ACCENT));
+        sb.setThumbTintList(Ui.tint(0xFFF6F1E6));
+        sb.setProgressBackgroundTintList(Ui.tint(0x33FFFFFF));
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dpi(this, 2f);
+        col.addView(sb, slp);
+
+        LinearLayout br = new LinearLayout(this);
+        br.setOrientation(LinearLayout.HORIZONTAL);
+        br.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lo = text(String.format(Locale.US, "%.2f", NoteStore.AUTO_CONF_MIN), 9.5f, 0xFF9A958A);
+        lo.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
+        br.addView(lo);
+        TextView tip = text("低于此值不自动转换 · 保留手写", 9.5f, 0xFF9A958A);
+        tip.setGravity(Gravity.CENTER);
+        tip.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        br.addView(tip);
+        TextView hi = text(String.format(Locale.US, "%.2f", NoteStore.AUTO_CONF_MAX), 9.5f, 0xFF9A958A);
+        hi.setGravity(Gravity.END);
+        hi.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0f));
+        br.addView(hi);
+        col.addView(br);
+
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float thr = NoteStore.clampAutoConf(NoteStore.AUTO_CONF_MIN + progress * NoteStore.AUTO_CONF_STEP);
+                val.setText(String.format(Locale.US, "%.2f", thr));
+                if (fromUser && nv != null) nv.setAutoConfThreshold(thr);
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                if (nv == null) return;
+                toast("低置信阈值 " + String.format(Locale.US, "%.2f", nv.getAutoConfThreshold())
+                        + "：停笔识别低于此值不自动转换，保留手写");
+            }
+        });
+        return col;
     }
 
     /** 选区颜色里的一个色板（画笔或荧光笔）。 */

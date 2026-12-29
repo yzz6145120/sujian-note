@@ -28,6 +28,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -96,6 +97,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean shapeSnap = true;      // 停笔图形规整
     private boolean autoBeautify = false;  // 停笔逐行美化（自动识别替换）
     private boolean cursiveOcr = false;    // 连笔 / 草书识别（宽容档参数）
+    private float autoConfThreshold = NoteStore.AUTO_CONF_DEFAULT; // 停笔美化：低于此置信度不自动转换
 
     // ---------- 相机（lock 保护） ----------
     private float vs, vtx, vty;
@@ -2272,6 +2274,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         d.shapeSnap = shapeSnap;
         d.autoBeautify = autoBeautify;
         d.cursiveOcr = cursiveOcr;
+        d.autoConfThreshold = autoConfThreshold;
         d.paperStyle = paperStyle;
         d.paperColor = paperColor;
         d.vs = vs;
@@ -2414,6 +2417,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             shapeSnap = n.shapeSnap;
             autoBeautify = n.autoBeautify;
             cursiveOcr = n.cursiveOcr;
+            autoConfThreshold = NoteStore.clampAutoConf(n.autoConfThreshold);
             lastInkStrokeId = -1;
             cancelAutoBeautifyLocked();
             hudOcrCount = 0;
@@ -3340,7 +3344,37 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             markUnsavedLocked();
             scheduleSaveLocked();
         }
-        toastLocked(on ? "停笔逐行美化已开启：写完一行停不到 1 秒，自动替换为楷体" : "停笔逐行美化已关闭");
+        toastLocked(on ? "停笔逐行美化已开启：写完一行停不到 1 秒，置信 ≥ " + fmtThr(autoConfThreshold)
+                + " 自动替换为楷体，低置信保留手写" : "停笔逐行美化已关闭");
+    }
+
+    /** 停笔逐行美化：低置信不自动转换的阈值（0.50–0.95，默认 0.75）。 */
+    public float getAutoConfThreshold() {
+        synchronized (lock) {
+            return autoConfThreshold;
+        }
+    }
+
+    /** 设置低置信阈值（自动吸附到 0.05 步长）；低于它的识别行停笔时不转换、保留手写。 */
+    public void setAutoConfThreshold(float thr) {
+        thr = NoteStore.clampAutoConf(thr);
+        synchronized (lock) {
+            if (Math.abs(thr - autoConfThreshold) < 0.001f) return;
+            autoConfThreshold = thr;
+            if (!autoRunning && (hudOcrDueAt == 0)
+                    && ("待机".equals(hudOcrStage) || "完成".equals(hudOcrStage) || "低置信".equals(hudOcrStage))) {
+                hudOcrInfo = autoBeautify
+                        ? "已开启 · 停 0.9s 识别 · 置信≥" + fmtThr(thr) + " 才转换"
+                        : "停笔逐行美化 · 关";
+            }
+            markUnsavedLocked();
+            scheduleSaveLocked();
+        }
+    }
+
+    /** 置信度阈值显示（两位小数，恒用英文小数点）。 */
+    private static String fmtThr(float v) {
+        return String.format(Locale.US, "%.2f", v);
     }
 
     public boolean isCursiveOcr() {
@@ -3410,7 +3444,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void hudOcrIdleLocked() {
         hudOcrDueAt = 0;
         hudOcrStage = "待机";
-        hudOcrInfo = autoBeautify ? "已开启 · 写完停 0.9s 自动识别" : "停笔逐行美化 · 关";
+        hudOcrInfo = autoBeautify ? "已开启 · 停 0.9s 识别 · 置信≥" + fmtThr(autoConfThreshold) + " 才转换" : "停笔逐行美化 · 关";
         hudOcrText = "";
         hudOcrFix = "";
         hudOcrTrace = "";
@@ -3608,17 +3642,48 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     if (acx >= lx0 - m && acx <= lx1 + m && acy >= ly0 - m && acy <= ly1 + m) keep.add(ln);
                 }
             }
-            int n = (keep == null || keep.isEmpty()) ? applyOcrText(frame, res) : applyOcrList(frame, keep);
-            Log.d(TAG, "autoBeautify done ms=" + res.ms + " lines=" + res.lines + " n=" + n);
+            // 低置信不自动转换：候选行里置信度低于阈值的行保留手写，只转换达到阈值的行
+            final float thr = autoConfThreshold;
+            List<HandwritingOcr.Line> candidates = (keep == null || keep.isEmpty()) ? res.lineList : keep;
+            ArrayList<HandwritingOcr.Line> pass = new ArrayList<>();
             int lowN = 0;
-            for (HandwritingOcr.Line ln : res.lineList) {
-                if (ln.low) lowN++;
+            float lowMin = 2f, lowMax = -1f;
+            for (HandwritingOcr.Line ln : candidates) {
+                if (ln == null || ln.text == null || ln.text.trim().isEmpty()) continue;
+                if (ln.conf < thr) {
+                    lowN++;
+                    if (ln.conf < lowMin) lowMin = ln.conf;
+                    if (ln.conf > lowMax) lowMax = ln.conf;
+                } else {
+                    pass.add(ln);
+                }
             }
-            String lowTag = lowN > 0 ? (" · 低置信 " + lowN + " 行") : "";
+            if (pass.isEmpty()) {
+                if (lowN > 0) {
+                    hudOcrStage = "低置信";
+                    hudOcrInfo = "用时 " + res.ms + "ms · 置信 " + fmtThr(lowMin) + " < 阈值 " + fmtThr(thr)
+                            + " · 未转换，保留手写";
+                    toastLocked("停笔美化 · 低置信 " + fmtThr(lowMin) + " < 阈值 " + fmtThr(thr) + "，未自动转换 · 保留手写");
+                } else {
+                    hudOcrStage = "完成";
+                    hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未盖住锚点，未替换";
+                }
+                Log.d(TAG, "autoBeautify skip low=" + lowN + " thr=" + fmtThr(thr));
+                return;
+            }
+            int n = applyOcrList(frame, pass);
+            Log.d(TAG, "autoBeautify done ms=" + res.ms + " lines=" + res.lines + " n=" + n + " blocked=" + lowN);
             if (n > 0) {
-                hudOcrStage = lowN > 0 ? "低置信" : "完成";
-                hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行" + lowTag;
-                toastLocked("停笔美化 · " + n + " 行 → 楷体" + (lowN > 0 ? "（低置信，请核对）" : "") + " · 可撤销");
+                if (lowN > 0) {
+                    hudOcrStage = "低置信";
+                    hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行 · 低置信 " + lowN
+                            + " 行保留手写（" + fmtThr(lowMin) + " < " + fmtThr(thr) + "）";
+                    toastLocked("停笔美化 · " + n + " 行 → 楷体 · 低置信 " + lowN + " 行保留手写 · 可撤销");
+                } else {
+                    hudOcrStage = "完成";
+                    hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行 · 阈值 " + fmtThr(thr);
+                    toastLocked("停笔美化 · " + n + " 行 → 楷体 · 可撤销");
+                }
             } else {
                 hudOcrStage = "完成";
                 hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未盖住锚点，未替换";

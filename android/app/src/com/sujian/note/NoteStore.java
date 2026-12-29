@@ -35,6 +35,21 @@ public final class NoteStore {
     public static final int MAX_TITLE = 24;
     public static final int MAX_FOLDER = 16;
 
+    /** 停笔逐行美化「低置信不自动转换」阈值：低于它的识别行保留手写、不自动替换。 */
+    public static final float AUTO_CONF_MIN = 0.50f;
+    public static final float AUTO_CONF_MAX = 0.95f;
+    public static final float AUTO_CONF_STEP = 0.05f;
+    public static final float AUTO_CONF_DEFAULT = 0.75f;
+
+    /** 规范化阈值：吸附到 0.05 步长并夹在 [0.50, 0.95]；非法值回落到默认 0.75。 */
+    public static float clampAutoConf(float v) {
+        if (Float.isNaN(v) || v <= 0f) return AUTO_CONF_DEFAULT;
+        float x = Math.round(v / AUTO_CONF_STEP) * AUTO_CONF_STEP;
+        if (x < AUTO_CONF_MIN) x = AUTO_CONF_MIN;
+        if (x > AUTO_CONF_MAX) x = AUTO_CONF_MAX;
+        return x;
+    }
+
     private final File dir;
     private final File foldersFile;
     private int seq = 0;
@@ -85,6 +100,8 @@ public final class NoteStore {
         public boolean autoBeautify = false;
         /** 连笔 / 草书识别（宽容档参数：放松切行、不切高行、补白更宽、阈值更松、词级回退）。 */
         public boolean cursiveOcr = false;
+        /** 停笔逐行美化：置信度低于此阈值的行不自动转换（保留手写）。 */
+        public float autoConfThreshold = AUTO_CONF_DEFAULT;
 
         // 背景：0 点阵纸 / 1 横格线 / 2 空白 + 背景色（HEX）
         public int paperStyle = Ink.PAPER_RULED;
@@ -300,6 +317,7 @@ public final class NoteStore {
         o.put("shapeSnap", d.shapeSnap);
         o.put("autoBeautify", d.autoBeautify);
         o.put("cursiveOcr", d.cursiveOcr);
+        o.put("autoConfThreshold", Math.round(clampAutoConf(d.autoConfThreshold) * 100f) / 100.0);
 
         JSONObject paper = new JSONObject();
         paper.put("style", Ink.clampPaperStyle(d.paperStyle));
@@ -349,6 +367,7 @@ public final class NoteStore {
         d.shapeSnap = o.optBoolean("shapeSnap", true);
         d.autoBeautify = o.optBoolean("autoBeautify", false);
         d.cursiveOcr = o.optBoolean("cursiveOcr", false);
+        d.autoConfThreshold = clampAutoConf((float) o.optDouble("autoConfThreshold", AUTO_CONF_DEFAULT));
         JSONObject paper = o.optJSONObject("paper");
         if (paper != null) {
             d.paperStyle = Ink.clampPaperStyle(paper.optInt("style", Ink.PAPER_RULED));
@@ -516,6 +535,7 @@ public final class NoteStore {
         n.shapeSnap = d.shapeSnap;
         n.autoBeautify = d.autoBeautify;
         n.cursiveOcr = d.cursiveOcr;
+        n.autoConfThreshold = clampAutoConf(d.autoConfThreshold);
         n.paperStyle = d.paperStyle;
         n.paperColor = d.paperColor;
         n.vs = d.vs;
