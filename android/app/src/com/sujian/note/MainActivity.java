@@ -1978,7 +1978,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         hudOcrStageTv.setMaxWidth(Ui.dpi(this, 130f));
         ro.addView(hudOcrStageTv);
 
-        hudOcrInfoTv = text("写完一句后单击笔侧键 → 识别并转换", 8.5f, 0xFF8A857A);
+        hudOcrInfoTv = text("单击笔侧键 → 只识别刚写的字", 8.5f, 0xFF8A857A);
         hudOcrInfoTv.setMaxLines(2);
         hudOcrInfoTv.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams oilp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2350,7 +2350,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 toolPopupBox.addView(seg, slp);
             }
             TextView tip = text(penTool
-                            ? "按住笔侧键书写 = 临时橡皮 · 写完一句悬空单击侧键 = 识别并转换，不按默认不转换"
+                            ? "按住笔侧键书写 = 临时橡皮 · 悬空单击侧键 = 只识别刚写的字并转换，不按默认不转换"
                             : "叠在墨迹上自动正片叠底，不遮字 · 按住笔侧键也可临时橡皮 · 悬空单击侧键识别并转换",
                     10f, 0xFF9A958A);
             LinearLayout.LayoutParams tiplp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2891,7 +2891,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· OPPO Pencil 3 按键走 KEY_F21（Android 16+ keyCode 334），已兼容 STYLUS_BUTTON_* 与 F21~F24\n"
                 + "· 压感监视面板实时显示收到的信号：「按键 KEY」= 任意 KeyEvent 的 keyCode↓/↑，\n"
                 + "  「侧键 BTN」= MotionEvent 的 buttonState(bs) / 工具类型(tt) 与悬空按键事件\n"
-                + "· 压感监视面板「识别 OCR」区块显示侧键识别的识别过程：单击侧键 → 识别中（行带大小 / 候选笔数 / 位图尺寸 / 标准档或连笔档）→ 完成（用时 / 识别行数 / 替换行数 / 低置信行数）；下面依次是最近一次识别出的文字（→ 开头）、拼写纠正记录（拼写 he1lo → hello）与逐段过程（#1 0.82 hello · 词典 helo→hello 0.71；× 表示没通过阈值，· 后面是补白 / 词典重排 / 词回退等说明）\n\n"
+                + "· 压感监视面板「识别 OCR」区块显示侧键识别的识别过程：单击侧键 → 识别中（新写范围 / 新写笔数 / 位图尺寸 / 标准档或连笔档）→ 完成（用时 / 识别行数 / 替换行数 / 低置信行数）；下面依次是最近一次识别出的文字（→ 开头）、拼写纠正记录（拼写 he1lo → hello）与逐段过程（#1 0.82 hello · 词典 helo→hello 0.71；× 表示没通过阈值，· 后面是补白 / 词典重排 / 词回退等说明）\n\n"
                 + "【顶部工具坞与二级菜单】\n"
                 + "· 顶部中央 4 个工具键：画笔 / 荧光笔 / 橡皮 / 选择\n"
                 + "· 单击未选中的工具键 → 直接切换到该工具（不弹菜单）\n"
@@ -2949,10 +2949,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 + "· 低置信不转换：菜单 →「低置信不转换阈值」滑块可调 0.50–0.95（步长 0.05，默认 0.75）；侧键识别出的行置信度低于该阈值时保留手写、不替换，HUD 与提示显示「低置信 x.xx < 阈值 y.yy · 未转换」，识别出的候选文字仍显示在 HUD 里供参考\n"
                 + "· 低于 0.55（连笔档 0.50）的结果仍直接视为未识别（不会给出候选文字）；阈值调到 0.50 时相当于全部照常转换（原行为）\n"
                 + "· 引擎是设备本地的 PP-OCRv4 模型，离线识别、不联网、不登录、模型随安装包自带；只认普通笔迹（不看纸纹、不算荧光笔）\n"
-                + "· 取「最新一笔」为锚点，按一整行手写的高度（并参考旁边已识别楷体字的高度）上下取带，同一个字的各笔一起识别；在已识别的字后面接着写再单击侧键即可继续转换\n"
+                + "· 只识别「上次成功转换之后刚写的那些字」：笔迹 id 单调递增，载入手稿时记下水线，单击侧键时只收集水线之后的普通笔迹，不再按锚点取一整行；前面的手写、已转换的楷体字一律不参与识别、也不被删除\n"
+                + "· 一次转换成功后水线推进，接着写下一句再单击即可继续转换；若有低置信行保留手写，水线不动，再按侧键可连同新写的字一起重试；撤销转换后恢复的手写重新算「刚写的」\n"
                 + "· 在已识别文字后面接着写：新字直接接在原有文字后面（或有空隙时单独成段），但沿用那一行的字号与基线，不会大小不一、不会上下浮动\n"                + "· 识别出来的文字大小按「手写笔的粗细」来定：用粗笔写的行替换成较大的楷体、细笔写的行替换成较小的楷体（按这行笔画的实际宽度换算，中号笔约 55 号字；粗笔大约是细笔的两倍）；接着写已识别文字所在的同一行时，仍沿用那一行已有的字号与基线\n"
                 + "· 英文单词拼写检查：识别出的英文会按内置词表（常用词 + 物理/化学/生物/数学学科词 + 英式拼写）纠正形近误认，如 he1lo → hello、l0ve → love、rnorning → morning、recieve → receive；本来就在词表里的词不动，中文 / 数字 / 公式符号不动，表里查不到的专有名词和生僻词保留原样\n"
-                + "· 只替换墨迹框盖住最新一笔的那一行，不会动别的行；认不出 / 在画图时静默保留手写，不弹错误\n"
+                + "· 只替换刚写的那批笔迹覆盖到的墨迹框，旧笔迹不删；认不出 / 在画图时静默保留手写，不弹错误\n"
                 + "· 每次替换单独一步撤销（撤销即恢复该行手写）；识别中又落笔会自动作废这次识别\n"
                 + "· 按横向文本行切分：一行太长会自动切成几段；竖排、表格、画图区域识别不了\n"
                 + "· 公式中的 Δ / α / 上下标和潦草连笔容易认错，认不出时把字写大、写开一点再试\n\n"
@@ -3688,7 +3689,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
         final boolean btnOcrOn = nv.isBtnOcr();
         menuBox.addView(itemRow(R.drawable.ic_ocr, "笔侧键识别转换 " + (btnOcrOn ? "· 开" : "· 关"),
-                btnOcrOn ? "写完一句后单击笔侧键 → 本地识别并替换成楷体（置信度低于阈值保留手写）· 不按侧键不转换 · 可撤销"
+                btnOcrOn ? "单击笔侧键 → 只识别刚写的字并替换成楷体（前面的内容不识别）· 置信度低于阈值保留手写 · 可撤销"
                         : "点按开启：写完一句单击笔侧键识别并转换；不按侧键默认保留手写",
                 new Runnable() {
                     @Override
@@ -3754,7 +3755,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.9.3 · 本地保存 · 不联网 · 文件夹 / 笔侧键识别转换 / 低置信阈值 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.9.4 · 本地保存 · 不联网 · 文件夹 / 笔侧键识别转换 / 低置信阈值 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);

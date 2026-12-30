@@ -195,6 +195,10 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean autoRunning;
     private int autoSeq;
     private long lastInkStrokeId = -1;
+    /** 侧键识别范围水线：只认 id > ocrWatermark 的普通笔迹（上次成功转换之前写的内容一律不识别）。 */
+    private long ocrWatermark = 0;
+    /** 最近一次成功转换前的水线：撤销 / 重做时回退到这里，让恢复的手写能再被识别。 */
+    private long ocrPrevWatermark = 0;
     private ExecutorService autoOcrExec;
     private final Runnable autoBeautifyRunnable = new Runnable() {
         @Override
@@ -259,7 +263,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     public volatile int hudSigSeq;
     // 停笔识别过程（HUD「识别 OCR」区块显示；识别线程 / 主线程都会写）
     public volatile String hudOcrStage = "待机";   // 当前 / 最近阶段：待机 / 等待停笔 / 识别中 / 完成 / 未识别 / 跳过 / 出错 / 已取消
-    public volatile String hudOcrInfo = "";        // 阶段细节（行带、位图、耗时、替换行数、错误等）
+    public volatile String hudOcrInfo = "";        // 阶段细节（新写范围、位图、耗时、替换行数、错误等）
     public volatile String hudOcrText = "";        // 最近一次识别出的文字（换行并成空格，超长截断）
     public volatile String hudOcrFix = "";         // 最近一次拼写纠正（形如 "he1lo → hello"，最多 3 条）
     public volatile String hudOcrTrace = "";       // 逐段识别过程（每行 "编号 置信度 文字 · 过程说明"，行间换行）
@@ -1081,12 +1085,20 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             return;
         }
         if (penDown || erasing || btnTempErase) return;
-        if (lastInkStrokeId < 0) {
-            toastLocked("先写一句话，再单击笔侧键识别转换");
+        if (!hasFreshInkLocked()) {
+            toastLocked("先写一句话，再单击笔侧键识别转换（只认上次转换之后新写的字）");
             return;
         }
         hapticLocked(6);
         onAutoBeautifyFire();
+    }
+
+    /** 是否存在「上次成功转换之后新写的」普通笔迹（需持有 lock）。 */
+    private boolean hasFreshInkLocked() {
+        for (Ink.Stroke st : strokes) {
+            if (st != null && st.type == Ink.TYPE_PEN && st.n > 0 && st.id > ocrWatermark) return true;
+        }
+        return false;
     }
 
     /** 书写途中按住侧键：收尾当前正在写的笔迹并切入「临时橡皮」，从当前笔尖位置开始擦（需持有 lock）。 */
@@ -2131,6 +2143,15 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         cancelAutoBeautifyLocked();
         ArrayList<Ink.Stroke> restored = Ink.strokesFromJsonString(snap);
         strokes = restored;
+        if (ocrPrevWatermark > 0) ocrWatermark = ocrPrevWatermark; // 撤销转换后恢复的手写重新算「刚写的」
+        lastInkStrokeId = -1;
+        for (int i = strokes.size() - 1; i >= 0; i--) {
+            Ink.Stroke st = strokes.get(i);
+            if (st != null && st.type == Ink.TYPE_PEN && st.n > 0 && st.id > ocrWatermark) {
+                lastInkStrokeId = st.id;
+                break;
+            }
+        }
         selIds.clear();
         selOrig.clear();
         selDragPending = false;
@@ -2362,6 +2383,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             cursiveOcr = n.cursiveOcr;
             autoConfThreshold = NoteStore.clampAutoConf(n.autoConfThreshold);
             lastInkStrokeId = -1;
+            ocrWatermark = Ink.newId();  // 载入手稿时已有笔迹全部算「旧内容」，只识别之后新写的
+            ocrPrevWatermark = 0;
             cancelAutoBeautifyLocked();
             hudOcrCount = 0;
             hudOcrIdleLocked();
@@ -2720,6 +2743,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             cancelAutoBeautifyLocked();
             pushHistoryLocked();
             strokes.clear();
+            ocrWatermark = Ink.newId();  // 清空后旧笔迹不再存在，重新开始一轮「刚写的字」
+            ocrPrevWatermark = 0;
+            lastInkStrokeId = -1;
             selIds.clear();
             live = null;
             closureCand = false;
@@ -2934,11 +2960,11 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
      */
     public int applyOcrText(OcrFrame frame, HandwritingOcr.Result res) {
         if (res == null || !res.ok) return 0;
-        return applyOcrList(frame, res.lineList);
+        return applyOcrList(frame, res.lineList, 0L);
     }
 
-    /** 只替换给定的这几行识别结果（按锚点行过滤后调用）。 */
-    private int applyOcrList(OcrFrame frame, List<HandwritingOcr.Line> lineList) {
+    /** 只替换给定的这几行识别结果；minStrokeId > 0 时只删 id 更大的「新写」笔迹，旧笔迹一律不动。 */
+    private int applyOcrList(OcrFrame frame, List<HandwritingOcr.Line> lineList, long minStrokeId) {
         if (frame == null || lineList == null || lineList.isEmpty()) return 0;
         int placed;
         synchronized (lock) {
@@ -2975,6 +3001,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             for (int i = 0; i < strokes.size(); i++) {
                 Ink.Stroke st = strokes.get(i);
                 if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
+                if (minStrokeId > 0 && st.id <= minStrokeId) continue; // 前面的内容绝不删
                 Ink.pointBBox(st, sb);
                 float cx = (sb[0] + sb[2]) * 0.5f;
                 float cy = (sb[1] + sb[3]) * 0.5f;
@@ -3285,7 +3312,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             markUnsavedLocked();
             scheduleSaveLocked();
         }
-        toastLocked(on ? "笔侧键识别转换已开启：写完一句后单击笔侧键 → 识别并转换为楷体（置信 ≥ "
+        toastLocked(on ? "笔侧键识别转换已开启：单击笔侧键 → 只识别刚写的字并转换为楷体（置信 ≥ "
                 + fmtThr(autoConfThreshold) + " 才替换，低置信保留手写）"
                 : "笔侧键识别转换已关闭：写完不自动转换，单击侧键也不再识别");
     }
@@ -3370,12 +3397,12 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         if (!btnOcr) {
             hudOcrStage = "待机";
             hudOcrInfo = "笔侧键识别转换 · 关";
-        } else if (lastInkStrokeId < 0) {
+        } else if (!hasFreshInkLocked()) {
             hudOcrStage = "待机";
             hudOcrInfo = "写完一句后单击笔侧键 → 识别并转换";
         } else {
             hudOcrStage = "待机";
-            hudOcrInfo = "写完一句 · 单击笔侧键识别并转换 · 置信≥" + fmtThr(autoConfThreshold);
+            hudOcrInfo = "刚写的字 · 单击笔侧键识别并转换（只认新写的）· 置信≥" + fmtThr(autoConfThreshold);
         }
     }
 
@@ -3383,7 +3410,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private void hudOcrIdleLocked() {
         hudOcrDueAt = 0;
         hudOcrStage = "待机";
-        hudOcrInfo = btnOcr ? "写完一句后单击笔侧键 → 识别并转换 · 置信≥" + fmtThr(autoConfThreshold) + " 才转换" : "笔侧键识别转换 · 关";
+        hudOcrInfo = btnOcr ? "单击笔侧键 → 只识别刚写的字 · 置信≥" + fmtThr(autoConfThreshold) + " 才转换" : "笔侧键识别转换 · 关";
         hudOcrText = "";
         hudOcrFix = "";
         hudOcrTrace = "";
@@ -3396,7 +3423,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
-    /** 笔侧键单击触发（或等待引擎 120ms 重试）：把最新一笔所在的「一句」渲染成墨迹位图，后台本地识别。 */
+    /** 笔侧键单击触发（或等待引擎 120ms 重试）：只把「上次转换后新写的」笔迹渲染成墨迹位图，后台本地识别。 */
     private void onAutoBeautifyFire() {
         final OcrFrame frame;
         final long seq;
@@ -3419,28 +3446,31 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 return;
             }
             seq = autoSeq;
-            Ink.Stroke anchor = null;
+            // 识别范围 = 上次成功转换以来「刚写的那些字」，不再按锚点取一整行。
+            // Stroke.id 单调递增（Ink.newId），载入手稿时把水线设为当时的最大 id，
+            // 所以前面的手写、已转换的楷体字都不会被收进来识别。
+            float[] sb = new float[4];
+            ArrayList<Ink.Stroke> freshStrokes = new ArrayList<>();
+            ArrayList<float[]> freshBoxes = new ArrayList<>();
+            float fy0 = Float.MAX_VALUE, fy1 = -Float.MAX_VALUE;
             for (Ink.Stroke st : strokes) {
-                if (st != null && st.id == lastInkStrokeId) {
-                    anchor = st;
-                    break;
-                }
+                if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0 || st.id <= ocrWatermark) continue;
+                Ink.pointBBox(st, sb);
+                freshStrokes.add(st);
+                freshBoxes.add(new float[]{sb[0], sb[1], sb[2], sb[3]});
+                if (sb[1] < fy0) fy0 = sb[1];
+                if (sb[3] > fy1) fy1 = sb[3];
             }
-            if (anchor == null || anchor.type != Ink.TYPE_PEN || anchor.n <= 0) {
+            if (freshStrokes.isEmpty()) {
                 hudOcrDueAt = 0;
                 hudOcrStage = "跳过";
-                hudOcrInfo = "锚点笔迹已不存在（已撤销 / 删除 / 擦除）";
+                hudOcrInfo = "没有新写的手写字（上次转换之前的笔迹不识别）";
                 return;
             }
-            float[] ab = new float[4], sb = new float[4];
-            Ink.pointBBox(anchor, ab);
-            float acy = (ab[1] + ab[3]) * 0.5f;
-            float ah = Math.max(12f, ab[3] - ab[1]);
-            // 「一行」的纵向范围不能只看锚点那一笔：多笔字的最后一笔常常只是一横 / 一点 / 一小竖（很矮），
-            // 按它自己的高度取带会把同一个字的上半截漏在带外，只拿半截字去识别，必然认不出或认错。
-            // 所以带高取「锚点笔画高度」与「一行手写高度（约 104dp，随当前缩放换算成世界单位）」的较大值，
-            // 再参考附近已识别文本（楷体字）的高度：在已识别的字后面接着写时，它就是当前手写的行高。
-            float band = Math.max(ah * 0.85f, 72f * density / Math.max(0.01f, vs));
+            float fh = Math.max(12f, fy1 - fy0);
+            float fcy = (fy0 + fy1) * 0.5f;
+            // 带高只用来参考附近已识别楷体字的高度、以及异常笔画过滤的行高基准，不再用来框选候选。
+            float band = Math.max(fh * 0.85f, 72f * density / Math.max(0.01f, vs));
             float[] tb = new float[4];
             float bestDy = Float.MAX_VALUE;
             for (Ink.Stroke st : strokes) {
@@ -3448,33 +3478,22 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 Ink.textBox(st, tb);
                 float th = tb[3] - tb[1];
                 if (!(th > 4f)) continue;
-                float dy = Math.abs((tb[1] + tb[3]) * 0.5f - acy);
+                float dy = Math.abs((tb[1] + tb[3]) * 0.5f - fcy);
                 if (dy > band * 2f) continue;
                 if (dy < bestDy) {
                     bestDy = dy;
                     band = Math.max(band, th * 1.3f);
                 }
             }
-            // 先收集行带内全部普通笔迹，再经异常笔画过滤剔除超限 / 离群笔画（误触长线、离群杂点）：
-            // 与便签引擎一致，只有过滤后的笔画参与位图渲染与笔画识别，避免把整行带偏。
-            ArrayList<Ink.Stroke> bandStrokes = new ArrayList<>();
-            ArrayList<float[]> bandBoxes = new ArrayList<>();
-            for (Ink.Stroke st : strokes) {
-                if (st == null || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
-                Ink.pointBBox(st, sb);
-                float cy = (sb[1] + sb[3]) * 0.5f;
-                if (cy < acy - band || cy > acy + band) continue;
-                bandStrokes.add(st);
-                bandBoxes.add(new float[]{sb[0], sb[1], sb[2], sb[3]});
-            }
+            // 只有「刚写的」这批笔画参与异常过滤 / 位图渲染 / 笔画序列识别。
             AbnormalStrokeFilter.Result af = AbnormalStrokeFilter.filter(
-                    bandBoxes.toArray(new float[0][]), band * 1.6f);
+                    freshBoxes.toArray(new float[0][]), band * 1.6f);
             ArrayList<Ink.Stroke> cand = new ArrayList<>();
             float x0 = Float.MAX_VALUE, y0 = Float.MAX_VALUE, x1 = -Float.MAX_VALUE, y1 = -Float.MAX_VALUE;
-            for (int i = 0; i < bandStrokes.size(); i++) {
+            for (int i = 0; i < freshStrokes.size(); i++) {
                 if (!af.keep[i]) continue;
-                float[] bb = bandBoxes.get(i);
-                cand.add(bandStrokes.get(i));
+                float[] bb = freshBoxes.get(i);
+                cand.add(freshStrokes.get(i));
                 if (bb[0] < x0) x0 = bb[0];
                 if (bb[1] < y0) y0 = bb[1];
                 if (bb[2] > x1) x1 = bb[2];
@@ -3484,8 +3503,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 hudOcrDueAt = 0;
                 hudOcrStage = "跳过";
                 hudOcrInfo = af.removed > 0
-                        ? "行带内只有异常笔画（已滤除 " + af.removed + " 笔）"
-                        : "行带内没有普通笔迹";
+                        ? "刚写的字都是异常笔画（已滤除 " + af.removed + " 笔）"
+                        : "没有新写的手写字";
                 return;
             }
             float pad = 16f;
@@ -3501,13 +3520,14 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             cursive = cursiveOcr;
             hudOcrDueAt = 0;
             hudOcrStage = "识别中";
-            hudOcrInfo = "行带 " + Math.round(x1 - x0) + "×" + Math.round(y1 - y0)
-                    + " · 候选 " + cand.size() + " 笔"
+            hudOcrInfo = "新写范围 " + Math.round(x1 - x0) + "×" + Math.round(y1 - y0)
+                    + " · 新写 " + cand.size() + " 笔"
                     + (af.removed > 0 ? "（滤除异常 " + af.removed + " 笔）" : "")
                     + " · 位图 " + frame.bmp.getWidth() + "×" + frame.bmp.getHeight()
                     + (cursive ? " · 连笔档" : " · 标准档");
             Log.d(TAG, "autoBeautify start frame=" + frame.bmp.getWidth() + "x" + frame.bmp.getHeight()
-                    + " strokes=" + cand.size() + " removedAbnormal=" + af.removed);
+                    + " fresh=" + cand.size() + " watermark=" + ocrWatermark
+                    + " removedAbnormal=" + af.removed);
         }
         try {
             ensureAutoOcrExec().submit(new Runnable() {
@@ -3539,7 +3559,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
-    /** 自动识别的结果回到主线程：内容没变才替换（复用 1.5.0 的整行替换逻辑）。 */
+    /** 自动识别的结果回到主线程：内容没变才替换（只替换刚写的那批笔迹）。 */
     private void finishAutoBeautify(OcrFrame frame, HandwritingOcr.Result res, long seq) {
         synchronized (lock) {
             autoRunning = false;
@@ -3570,33 +3590,10 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 hudOcrInfo = "用时 " + res.ms + "ms · 无文字（置信不足或只有涂画），保留手写";
                 return;
             }
-            // 带子比原来宽了，可能把上下相邻行的笔迹也渲进同一张图；只替换「墨迹框盖住锚点」的那一行，
-            // 别顺手把别的行也换了。
-            List<HandwritingOcr.Line> keep = null;
-            Ink.Stroke anchor = null;
-            for (Ink.Stroke st : strokes) {
-                if (st != null && st.id == lastInkStrokeId) {
-                    anchor = st;
-                    break;
-                }
-            }
-            if (anchor != null && anchor.type == Ink.TYPE_PEN && anchor.n > 0) {
-                float[] ab = new float[4];
-                Ink.pointBBox(anchor, ab);
-                float acx = (ab[0] + ab[2]) * 0.5f, acy = (ab[1] + ab[3]) * 0.5f;
-                keep = new ArrayList<>();
-                for (HandwritingOcr.Line ln : res.lineList) {
-                    float lx0 = frame.x0 + ln.x0 / frame.scale;
-                    float lx1 = frame.x0 + (ln.x1 + 1) / frame.scale;
-                    float ly0 = frame.y0 + ln.y0 / frame.scale;
-                    float ly1 = frame.y0 + (ln.y1 + 1) / frame.scale;
-                    float m = Math.max(4f, (ly1 - ly0) * 0.25f);
-                    if (acx >= lx0 - m && acx <= lx1 + m && acy >= ly0 - m && acy <= ly1 + m) keep.add(ln);
-                }
-            }
+            // 位图里只有「刚写的」笔迹，识别出的每一行都对应刚写的字，不再按锚点行过滤。
             // 低置信不自动转换：候选行里置信度低于阈值的行保留手写，只转换达到阈值的行
             final float thr = autoConfThreshold;
-            List<HandwritingOcr.Line> candidates = (keep == null || keep.isEmpty()) ? res.lineList : keep;
+            List<HandwritingOcr.Line> candidates = res.lineList;
             ArrayList<HandwritingOcr.Line> pass = new ArrayList<>();
             int lowN = 0;
             float lowMin = 2f, lowMax = -1f;
@@ -3618,19 +3615,26 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                     toastLocked("侧键识别 · 低置信 " + fmtThr(lowMin) + " < 阈值 " + fmtThr(thr) + "，未转换 · 保留手写");
                 } else {
                     hudOcrStage = "完成";
-                    hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未盖住锚点，未替换";
+                    hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未能替换";
                 }
                 Log.d(TAG, "autoBeautify skip low=" + lowN + " thr=" + fmtThr(thr));
                 return;
             }
-            int n = applyOcrList(frame, pass);
-            if (n > 0) lastInkStrokeId = -1; // 这一句已转成文字，等下一句写完再单击侧键
+            int n = applyOcrList(frame, pass, ocrWatermark);
+            if (n > 0) {
+                lastInkStrokeId = -1;
+                // 全部达标才结算这一批；有低置信行保留手写时水线不动，再按侧键可连同新写的字一起重试
+                if (lowN == 0) {
+                    ocrPrevWatermark = ocrWatermark;
+                    ocrWatermark = Ink.newId();
+                }
+            }
             Log.d(TAG, "autoBeautify done ms=" + res.ms + " lines=" + res.lines + " n=" + n + " blocked=" + lowN);
             if (n > 0) {
                 if (lowN > 0) {
                     hudOcrStage = "低置信";
                     hudOcrInfo = "用时 " + res.ms + "ms · " + res.lines + " 行 → 替换 " + n + " 行 · 低置信 " + lowN
-                            + " 行保留手写（" + fmtThr(lowMin) + " < " + fmtThr(thr) + "）";
+                            + " 行保留手写（" + fmtThr(lowMin) + " < " + fmtThr(thr) + "）· 可再按侧键重试";
                     toastLocked("侧键识别 · " + n + " 行 → 楷体 · 低置信 " + lowN + " 行保留手写 · 可撤销");
                 } else {
                     hudOcrStage = "完成";
@@ -3639,7 +3643,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
                 }
             } else {
                 hudOcrStage = "完成";
-                hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未盖住锚点，未替换";
+                hudOcrInfo = "用时 " + res.ms + "ms · 识别 " + res.lines + " 行 · 未能替换";
             }
         }
     }
