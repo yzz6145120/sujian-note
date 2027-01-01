@@ -1,30 +1,46 @@
 #!/usr/bin/env bash
 # 素笺 · 一键构建脚本（零 Gradle；唯一第三方运行时 = ONNX Runtime，仅手写识别本地推理用）
 # 流程: aapt2 compile -> aapt2 link(含 assets) -> javac(-source 8 -target 8) -> D8(含 ORT) -> 打包+zipalign 等价 -> apksig(v3)
-# 依赖: JBR(DevEco Studio 自带) + tools/dl/{android-all.jar,r8.jar,apksig.jar,ort-android.aar} + tools/bt/aapt2.exe + python
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/android/app/src"
 BUILD="$ROOT/android/build"
 TOOLS="$ROOT/tools"
-JBR="${JBR:-/d/APP/DevEco Studio/jbr/bin}"
-JAVA="$JBR/java.exe"
-JAVAC="$JBR/javac.exe"
-KEYTOOL="$JBR/keytool.exe"
+UNAME_S="$(uname -s)"
+case "$UNAME_S" in
+    MINGW*|MSYS*|CYGWIN*) WIN=1 ;;
+    *) WIN=0 ;;
+esac
+if [ "$WIN" = "1" ]; then EXE=".exe"; else EXE=""; fi
+
+# JDK：优先 $JBR（可含 bin/ 或不含），否则找 PATH 上的 javac
+if [ -n "${JBR:-}" ] && [ -x "$JBR/javac$EXE" ]; then JDK="$JBR"
+elif [ -n "${JBR:-}" ] && [ -x "$JBR/bin/javac$EXE" ]; then JDK="$JBR/bin"
+elif [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/javac$EXE" ]; then JDK="$JAVA_HOME/bin"
+elif [ -x "/d/APP/DevEco Studio/jbr/bin/javac.exe" ]; then JDK="/d/APP/DevEco Studio/jbr/bin"
+else JDK="$(dirname "$(command -v javac)")"; fi
+JAVA="$JDK/java$EXE"
+JAVAC="$JDK/javac$EXE"
+KEYTOOL="$JDK/keytool$EXE"
+
 ORT_AAR="$TOOLS/dl/ort-android.aar"
 ORT_VERSION="1.18.0"
 ORT_URL_CN="https://maven.aliyun.com/repository/public/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VERSION}/onnxruntime-android-${ORT_VERSION}.aar"
 ORT_URL="https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/${ORT_VERSION}/onnxruntime-android-${ORT_VERSION}.aar"
-AAPT2="$TOOLS/bt/aapt2.exe"
-ANDROID_JAR="$TOOLS/dl/android-all.jar"
+if [ -f "$TOOLS/bt/aapt2.exe" ]; then AAPT2="$TOOLS/bt/aapt2.exe"; else AAPT2="$TOOLS/bt/aapt2"; fi
+if [ -f "$TOOLS/dl/android-all.jar" ]; then ANDROID_JAR="$TOOLS/dl/android-all.jar"; else ANDROID_JAR="$TOOLS/platform/android-35/android.jar"; fi
 R8_JAR="$TOOLS/dl/r8.jar"
 APKSIG_JAR="$TOOLS/dl/apksig.jar"
 KS="$ROOT/android/keystore/sujian.p12"
 KS_PASS="sujian2026"
 KS_ALIAS="sujian"
-NAME="sujian-1.9.1"
+VER_CODE="1100"
+VER_NAME="1.10.0"
+NAME="sujian-${VER_NAME}"
 OUT="$BUILD/$NAME.apk"
+
+mpath() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 
 echo "==> 0/6 清理并准备目录"
 rm -rf "$BUILD"
@@ -41,10 +57,8 @@ if [ ! -f "$ORT_AAR" ]; then
 fi
 unzip -o -q "$ORT_AAR" classes.jar 'jni/arm64-v8a/*' -d "$BUILD/ort"
 ORT_JAR="$BUILD/ort/classes.jar"
-case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) ORT_JAR_WIN="$(cygpath -m "$ORT_JAR")"; ANDROID_JAR_WIN="$(cygpath -m "$ANDROID_JAR")"; CPSEP=';' ;;
-    *) ORT_JAR_WIN="$ORT_JAR"; ANDROID_JAR_WIN="$ANDROID_JAR"; CPSEP=':' ;;
-esac
+if [ "$WIN" = "1" ]; then CPSEP=';'; else CPSEP=':'; fi
+ORT_JAR_WIN="$(mpath "$ORT_JAR")"; ANDROID_JAR_WIN="$(mpath "$ANDROID_JAR")"
 
 echo "==> 1/6 aapt2 compile"
 "$AAPT2" compile --dir "$SRC/res" -o "$BUILD/res.zip"
@@ -57,7 +71,7 @@ echo "==> 2/6 aapt2 link（含 assets：OCR 模型与词典、手写楷体字体
     --java "$BUILD/gen" \
     "$BUILD/res.zip" \
     --min-sdk-version 29 --target-sdk-version 35 \
-    --version-code 194 --version-name 1.9.4 \
+    --version-code "$VER_CODE" --version-name "$VER_NAME" \
     --auto-add-overlay
 
 echo "==> 3/6 javac (source/target 8)"
@@ -84,7 +98,7 @@ if [ ! -f "$KS" ]; then
 fi
 "$JAVAC" -encoding UTF-8 -nowarn -cp "$APKSIG_JAR" -d "$BUILD/signer" \
     "$TOOLS/SignApk.java" "$TOOLS/VerifyApk.java"
-CP_SIGN="$(cygpath -m "$APKSIG_JAR");$(cygpath -m "$BUILD/signer")"
+CP_SIGN="$(mpath "$APKSIG_JAR")${CPSEP}$(mpath "$BUILD/signer")"
 "$JAVA" -cp "$CP_SIGN" SignApk \
     "$BUILD/unsigned.apk" "$OUT" "$KS" "$KS_PASS" "$KS_ALIAS" "$KS_PASS" SUJIAN
 "$JAVA" -cp "$CP_SIGN" VerifyApk "$OUT"

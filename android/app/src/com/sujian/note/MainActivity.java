@@ -119,6 +119,9 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private boolean libSelectMode = false;
     private final LinkedHashSet<String> libSel = new LinkedHashSet<>();
     private static final int REQ_IMPORT = 4201;
+    private static final int REQ_BACKUP_EXPORT = 4202;
+    private static final int REQ_BACKUP_IMPORT = 4203;
+    private static final String[] SORT_LABELS = {"最近更新", "按名称", "按笔迹数"};
 
     // 编辑器外壳
     private FrameLayout chrome;
@@ -637,6 +640,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 if (mf.equals(libFolder)) list.add(m);
             }
         }
+        int sortMode = getSharedPreferences("sujian.ui", MODE_PRIVATE).getInt("lib_sort", 0);
+        NoteStore.sortMetas(list, sortMode);
         if (libSelectMode) {
             Set<String> valid = new HashSet<>();
             for (NoteStore.Meta m : list) valid.add(m.id);
@@ -771,6 +776,93 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 showNewFolderDialog();
             }
         }, null));
+        final int sortMode = getSharedPreferences("sujian.ui", MODE_PRIVATE).getInt("lib_sort", 0);
+        libFolderBar.addView(folderChip("排序 · " + SORT_LABELS[Math.max(0, Math.min(SORT_LABELS.length - 1, sortMode))], false, new Runnable() {
+            @Override
+            public void run() {
+                int next = (getSharedPreferences("sujian.ui", MODE_PRIVATE).getInt("lib_sort", 0) + 1) % SORT_LABELS.length;
+                getSharedPreferences("sujian.ui", MODE_PRIVATE).edit().putInt("lib_sort", next).apply();
+                toast("排序 · " + SORT_LABELS[next]);
+                refreshLibrary();
+            }
+        }, null));
+        libFolderBar.addView(folderChip("回收站 " + store.trashCount(), false, new Runnable() {
+            @Override
+            public void run() {
+                showTrashDialog();
+            }
+        }, null));
+    }
+
+    // ---------- 回收站 ----------
+    private void showTrashDialog() {
+        final Dialog dl = new Dialog(this);
+        dl.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        final LinearLayout box = panelBox();
+        TextView t = text("回收站", 16f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.serifBold());
+        box.addView(t);
+        List<NoteStore.Meta> tr = store.listTrash();
+        TextView sub = text(tr.isEmpty() ? "回收站是空的" : "共 " + tr.size() + " 份 · 点按恢复 · 长按彻底删除", 11f, Ui.TEXT_SUB);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = Ui.dpi(this, 3f);
+        slp.bottomMargin = Ui.dpi(this, 10f);
+        box.addView(sub, slp);
+        ScrollView sv = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(col);
+        for (final NoteStore.Meta m : tr) {
+            LinearLayout row = itemRow(R.drawable.ic_back, m.title, NoteStore.formatTime(m.updatedAt) + " · " + m.count + " 笔 · 点按恢复", new Runnable() {
+                @Override
+                public void run() {
+                    dl.dismiss();
+                    NoteStore.Meta r = store.restoreFromTrash(m.id);
+                    refreshLibrary();
+                    toast(r == null ? "恢复失败" : "已恢复「" + r.title + "」");
+                }
+            });
+            row.setOnLongClickListener(new View.OnLongClickListener() {
+                @Override
+                public boolean onLongClick(View v) {
+                    dl.dismiss();
+                    showConfirm("彻底删除", "「" + m.title + "」将从回收站永久删除，无法恢复。", "彻底删除", true, new Runnable() {
+                        @Override
+                        public void run() {
+                            store.deleteForever(m.id);
+                            refreshLibrary();
+                            toast("已彻底删除");
+                        }
+                    });
+                    return true;
+                }
+            });
+            col.addView(row);
+        }
+        if (!tr.isEmpty()) {
+            box.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dpi(this, Math.min(300f, 64f * tr.size()))));
+            box.addView(actionRow(R.drawable.ic_trash, 0xFFE0563F, "清空回收站", new Runnable() {
+                @Override
+                public void run() {
+                    dl.dismiss();
+                    showConfirm("清空回收站", "回收站里的 " + store.trashCount() + " 份手稿将被永久删除，无法恢复。", "清空", true, new Runnable() {
+                        @Override
+                        public void run() {
+                            store.emptyTrash();
+                            refreshLibrary();
+                            toast("回收站已清空");
+                        }
+                    });
+                }
+            }));
+        }
+        box.addView(actionRow(R.drawable.ic_close, Ui.TEXT_SUB, "关闭", new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+            }
+        }));
+        presentPanel(dl, box, 320f);
     }
 
     private TextView folderChip(String label, boolean selected, final Runnable onClick, final Runnable onLongClick) {
@@ -1207,7 +1299,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
             String fn = folderNameOf(folders, m.folder);
             if (fn != null) loc = " · " + fn;
         }
-        st.setText(NoteStore.formatTime(m.updatedAt) + " · " + m.count + " 笔" + loc);
+        st.setText((m.pinned ? "置顶 · " : "") + NoteStore.formatTime(m.updatedAt) + " · " + m.count + " 笔" + loc);
         st.setTextSize(11.5f);
         st.setMaxLines(1);
         st.setEllipsize(TextUtils.TruncateAt.END);
@@ -1257,6 +1349,17 @@ public class MainActivity extends Activity implements NoteView.Listener {
         slp.bottomMargin = Ui.dpi(this, 10f);
         box.addView(sub, slp);
 
+        final Runnable pinRun = new Runnable() {
+            @Override
+            public void run() {
+                dl.dismiss();
+                store.setPinned(m.id, !m.pinned);
+                refreshLibrary();
+                toast(m.pinned ? "已取消置顶" : "已置顶「" + m.title + "」");
+            }
+        };
+        // 注意：m.pinned 是打开面板时的状态，handler 里按旧值取反
+        box.addView(actionRow(R.drawable.ic_leaf, m.pinned ? 0xFFF06A4A : 0xFFF6F1E6, m.pinned ? "取消置顶" : "置顶 / 星标", pinRun));
         box.addView(actionRow(R.drawable.ic_pen, 0xFFF6F1E6, "重命名", new Runnable() {
             @Override
             public void run() {
@@ -1312,12 +1415,12 @@ public class MainActivity extends Activity implements NoteView.Listener {
     }
 
     private void confirmDelete(final NoteStore.Meta m) {
-        showConfirm("删除手稿", "「" + m.title + "」将被永久删除，无法恢复。", "删除", true, new Runnable() {
+        showConfirm("删除手稿", "「" + m.title + "」将移入回收站，可在手稿库「回收站」里恢复。", "移入回收站", true, new Runnable() {
             @Override
             public void run() {
                 store.delete(m.id);
                 refreshLibrary();
-                toast("已删除「" + m.title + "」");
+                toast("已移入回收站 · 可恢复");
             }
         });
     }
@@ -1690,6 +1793,12 @@ public class MainActivity extends Activity implements NoteView.Listener {
             @Override
             public void run() {
                 nv.duplicateSelection();
+            }
+        }));
+        selBar.addView(selAction(R.drawable.ic_fit, "旋转", new Runnable() {
+            @Override
+            public void run() {
+                nv.rotateSelectionBy(15f);
             }
         }));
         selBar.addView(selAction(R.drawable.ic_trash, "删除", new Runnable() {
@@ -3563,15 +3672,27 @@ public class MainActivity extends Activity implements NoteView.Listener {
 
         // 4.5) 纸张 · 背景（点阵纸 / 横格线 / 空白 + 背景色）
         menuBox.addView(sectionLabel("纸张 · 背景"));
-        LinearLayout pseg = segmented(new String[]{"点阵纸", "横格线", "空白"}, nv.getPaperStyle(), new IntCb() {
+        final int curPaper = Ink.clampPaperStyle(nv.getPaperStyle());
+        LinearLayout pseg = segmented(new String[]{"点阵纸", "横格线", "空白", "方格"}, curPaper <= 3 ? curPaper : -1, new IntCb() {
             @Override
             public void on(int idx) {
                 nv.setPaperStyle(idx);
-                toast(idx == 0 ? "背景 · 点阵纸" : (idx == 1 ? "背景 · 横格线" : "背景 · 空白"));
+                toast("背景 · " + Paper.label(idx));
                 rebuildMenu();
             }
         });
         menuBox.addView(pseg);
+        LinearLayout pseg2 = segmented(new String[]{"米字格", "康奈尔", "五线谱"}, curPaper >= 4 ? curPaper - 4 : -1, new IntCb() {
+            @Override
+            public void on(int idx) {
+                nv.setPaperStyle(idx + 4);
+                toast("背景 · " + Paper.label(idx + 4));
+                rebuildMenu();
+            }
+        });
+        LinearLayout.LayoutParams pseg2lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pseg2lp.topMargin = Ui.dpi(this, 5f);
+        menuBox.addView(pseg2, pseg2lp);
         LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         pclp.topMargin = Ui.dpi(this, 9f);
         menuBox.addView(paperColorRow(), pclp);
@@ -3657,6 +3778,35 @@ public class MainActivity extends Activity implements NoteView.Listener {
         menuBox.addView(tr, trlp);
 
         // 6) 手稿
+        menuBox.addView(sectionLabel("文字与剪贴板"));
+        menuBox.addView(itemRow(R.drawable.ic_pen, "插入文字…", "键盘输入一段文字 · 落在当前视图中央，可拖动 / 缩放 / 旋转 / 双击改字", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                showInputDialog("插入文字", "", 160, new StrCb() {
+                    @Override
+                    public void on(String txt) {
+                        if (nv != null && txt != null && !txt.trim().isEmpty()) nv.insertText(txt);
+                    }
+                });
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_copy, "复制所选笔迹", nv.selectedCount() > 0 ? "已选 " + nv.selectedCount() + " 笔 · 复制后可到其他手稿粘贴" : "先用套索选中笔迹", new Runnable() {
+            @Override
+            public void run() {
+                if (nv == null) return;
+                if (nv.copySelection() <= 0) toast("先用套索选中要复制的笔迹");
+                else closeMenu(true);
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_plus, "粘贴笔迹", "粘贴刚复制的笔迹（+22 偏移，自动选中）· 可跨手稿", new Runnable() {
+            @Override
+            public void run() {
+                if (nv == null) return;
+                int n = nv.pasteFromClipboard();
+                if (n > 0) closeMenu(true);
+            }
+        }));
         menuBox.addView(sectionLabel("手稿"));
         menuBox.addView(itemRow(R.drawable.ic_pen, "重命名", null, new Runnable() {
             @Override
@@ -3687,6 +3837,20 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 exportNotesLossless(Collections.singletonList(curId), true);
             }
         }));
+        menuBox.addView(itemRow(R.drawable.ic_download, "备份整个手稿库（.zip）", "全部手稿 + 文件夹打成 zip · 存到文件管理器 / U 盘 / 网盘同步目录", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                exportLibraryBackup();
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_download, "从整库备份恢复（.zip）", "合并恢复：只补缺失与更旧的版本，不会覆盖设备上更新的手稿", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                importLibraryBackup();
+            }
+        }));
         final boolean btnOcrOn = nv.isBtnOcr();
         menuBox.addView(itemRow(R.drawable.ic_ocr, "笔侧键识别转换 " + (btnOcrOn ? "· 开" : "· 关"),
                 btnOcrOn ? "单击笔侧键 → 只识别刚写的字并替换成楷体（前面的内容不识别）· 置信度低于阈值保留手写 · 可撤销"
@@ -3700,6 +3864,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
                     }
                 }));
         menuBox.addView(autoConfThresholdRow());
+        final boolean keepInkOn = nv.isOcrKeepInk();
+        menuBox.addView(itemRow(R.drawable.ic_ocr, "识别后保留手写 " + (keepInkOn ? "· 开" : "· 关"),
+                keepInkOn ? "识别只加一层看不见的文字：手写原样保留，手稿库可搜索、可导出纯文字稿 TXT"
+                        : "点按开启：识别不替换手写，只把识别出的文字记在隐形文字层里（供搜索 / TXT 导出）",
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        if (nv == null) return;
+                        nv.setOcrKeepInk(!nv.isOcrKeepInk());
+                        rebuildMenu();
+                    }
+                }));
         final boolean cursiveOn = nv.isCursiveOcr();
         menuBox.addView(itemRow(R.drawable.ic_ocr, "连笔 / 草书识别 " + (cursiveOn ? "· 开" : "· 关"),
                 cursiveOn ? "宽容档：放松切行、不切高行、补白更宽、阈值更松、认不出时按词重试"
@@ -3755,7 +3931,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.9.4 · 本地保存 · 不联网 · 文件夹 / 笔侧键识别转换 / 低置信阈值 / 连笔识别 / 中英笔画识别 / 语言模型 / 图形规整 / 文字编辑", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.10.0 · 本地保存 · 不联网 · 纸张模板 / 文字工具 / 选区旋转 / 复制粘贴 / 置顶排序 / 回收站 / 整库备份 / 文字层", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
@@ -4860,6 +5036,32 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }
     }
 
+    // ---------- 整库 zip 备份 / 恢复（SAF，不需要存储权限） ----------
+    private void exportLibraryBackup() {
+        if (inEditor && nv != null) nv.flushSave();
+        Intent it = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        it.setType("application/zip");
+        it.putExtra(Intent.EXTRA_TITLE, "素笺手稿库备份-" + stampForFile() + ".zip");
+        try {
+            startActivityForResult(it, REQ_BACKUP_EXPORT);
+        } catch (Throwable t) {
+            toast("无法打开文件保存器");
+        }
+    }
+
+    private void importLibraryBackup() {
+        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        it.setType("*/*");
+        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(it, REQ_BACKUP_IMPORT);
+        } catch (Throwable t) {
+            toast("无法打开文件选择器");
+        }
+    }
+
     private void pickImportFiles() {
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         it.addCategory(Intent.CATEGORY_OPENABLE);
@@ -4903,6 +5105,79 @@ public class MainActivity extends Activity implements NoteView.Listener {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_BACKUP_EXPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            toast("正在打包手稿库备份…");
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final int[] res = {0, 0};
+                    OutputStream os = null;
+                    try {
+                        os = getContentResolver().openOutputStream(uri, "w");
+                        if (os != null) res[0] = store.writeBackup(os);
+                    } catch (Throwable t) {
+                        res[1] = 1;
+                    } finally {
+                        if (os != null) {
+                            try {
+                                os.flush();
+                                os.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (res[1] == 0) toast("已备份 " + res[0] + " 份手稿（zip）");
+                            else toast("备份失败：无法写入所选位置");
+                        }
+                    });
+                }
+            }, "sujian-backup-export").start();
+            return;
+        }
+        if (requestCode == REQ_BACKUP_IMPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            toast("正在从备份恢复…");
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final NoteStore.RestoreStats[] out = new NoteStore.RestoreStats[1];
+                    InputStream in = null;
+                    try {
+                        in = getContentResolver().openInputStream(uri);
+                        if (in != null) out[0] = store.restoreBackup(in, d);
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (in != null) {
+                            try {
+                                in.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            refreshLibrary();
+                            NoteStore.RestoreStats st = out[0];
+                            if (st == null) {
+                                toast("恢复失败：不是有效的素笺整库备份 zip");
+                            } else {
+                                StringBuilder sb = new StringBuilder("已恢复 " + st.notes + " 份手稿");
+                                if (st.folders > 0) sb.append(" · 补建 " + st.folders + " 个文件夹");
+                                if (st.skipped > 0) sb.append(" · 跳过 " + st.skipped + " 份较旧或相同");
+                                if (st.failed > 0) sb.append(" · 失败 " + st.failed);
+                                toast(sb.toString());
+                            }
+                        }
+                    });
+                }
+            }, "sujian-backup-import").start();
+            return;
+        }
         if (requestCode != REQ_IMPORT || resultCode != RESULT_OK || data == null) return;
         final ArrayList<Uri> uris = new ArrayList<>();
         ClipData clip = data.getClipData();

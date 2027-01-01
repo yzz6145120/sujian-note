@@ -13,6 +13,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -21,9 +23,14 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 /**
  * NoteStore —— 本地手稿库：filesDir/notes/&lt;id&gt;.json，原子写入（tmp → fsync → rename）。
@@ -51,6 +58,7 @@ public final class NoteStore {
     }
 
     private final File dir;
+    private final File trashDir;
     private final File foldersFile;
     private int seq = 0;
 
@@ -61,6 +69,8 @@ public final class NoteStore {
         public int count;
         /** 所属文件夹 id；"" = 未分类（根目录）。 */
         public String folder = "";
+        /** 置顶 / 星标。 */
+        public boolean pinned = false;
     }
 
     /** 手稿文件夹（仅分组元数据；手稿本身仍平铺在 notes/ 下）。 */
@@ -76,6 +86,8 @@ public final class NoteStore {
         public long updatedAt;
         /** 所属文件夹 id；"" = 未分类（根目录）。 */
         public String folder = "";
+        /** 置顶 / 星标。 */
+        public boolean pinned = false;
         public ArrayList<Ink.Stroke> strokes = new ArrayList<>();
 
         public String tool = "pen";
@@ -102,6 +114,8 @@ public final class NoteStore {
         public boolean cursiveOcr = false;
         /** 笔侧键识别转换：置信度低于此阈值的行不转换（保留手写）。 */
         public float autoConfThreshold = AUTO_CONF_DEFAULT;
+        /** 识别后保留手写：只加隐形文字层（可搜索 / 导出 TXT），不替换笔迹。 */
+        public boolean ocrKeepInk = false;
 
         // 背景：0 点阵纸 / 1 横格线 / 2 空白 + 背景色（HEX）
         public int paperStyle = Ink.PAPER_RULED;
@@ -116,6 +130,8 @@ public final class NoteStore {
     public NoteStore(Context ctx) {
         dir = new File(ctx.getFilesDir(), "notes");
         if (!dir.exists()) dir.mkdirs();
+        trashDir = new File(ctx.getFilesDir(), "trash");
+        if (!trashDir.exists()) trashDir.mkdirs();
         foldersFile = new File(ctx.getFilesDir(), "folders.json");
         Ink.initTextFont(ctx); // 缩略图里的文本对象需要手写楷体
     }
@@ -222,6 +238,7 @@ public final class NoteStore {
                     m.updatedAt = o.optLong("updatedAt", f.lastModified());
                     m.folder = o.optString("folder", "");
                     if (m.folder == null) m.folder = "";
+                    m.pinned = o.optBoolean("pinned", false);
                     JSONArray strokes = o.optJSONArray("strokes");
                     m.count = strokes == null ? 0 : strokes.length();
                     out.add(m);
@@ -232,10 +249,30 @@ public final class NoteStore {
         Collections.sort(out, new Comparator<Meta>() {
             @Override
             public int compare(Meta a, Meta b) {
+                if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
                 return Long.compare(b.updatedAt, a.updatedAt);
             }
         });
         return out;
+    }
+
+    /** 手稿库排序：0 = 最近更新（置顶仍排最前），1 = 按名称，2 = 按笔迹数（多 → 少）。 */
+    public static void sortMetas(List<Meta> list, final int mode) {
+        if (list == null || mode == 0) return;
+        Collections.sort(list, new Comparator<Meta>() {
+            @Override
+            public int compare(Meta a, Meta b) {
+                if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+                if (mode == 1) {
+                    String ta = a.title == null ? "" : a.title;
+                    String tb = b.title == null ? "" : b.title;
+                    int c = ta.compareToIgnoreCase(tb);
+                    return c != 0 ? c : Long.compare(b.updatedAt, a.updatedAt);
+                }
+                int c = Integer.compare(b.count, a.count);
+                return c != 0 ? c : Long.compare(b.updatedAt, a.updatedAt);
+            }
+        });
     }
 
     private Meta metaOf(NoteData d) {
@@ -245,6 +282,7 @@ public final class NoteStore {
         m.updatedAt = d.updatedAt;
         m.count = d.strokes == null ? 0 : d.strokes.size();
         m.folder = d.folder == null ? "" : d.folder;
+        m.pinned = d.pinned;
         return m;
     }
 
@@ -291,6 +329,7 @@ public final class NoteStore {
         o.put("title", d.title == null ? "" : d.title);
         o.put("updatedAt", d.updatedAt);
         o.put("folder", d.folder == null ? "" : d.folder);
+        o.put("pinned", d.pinned);
         o.put("strokes", Ink.strokesToJson(d.strokes == null ? new ArrayList<Ink.Stroke>() : d.strokes));
         o.put("tool", d.tool == null ? "pen" : d.tool);
 
@@ -317,6 +356,7 @@ public final class NoteStore {
         o.put("shapeSnap", d.shapeSnap);
         o.put("btnOcr", d.btnOcr);
         o.put("cursiveOcr", d.cursiveOcr);
+        o.put("ocrKeepInk", d.ocrKeepInk);
         o.put("autoConfThreshold", Math.round(clampAutoConf(d.autoConfThreshold) * 100f) / 100.0);
 
         JSONObject paper = new JSONObject();
@@ -339,6 +379,7 @@ public final class NoteStore {
         d.updatedAt = o.optLong("updatedAt", System.currentTimeMillis());
         d.folder = o.optString("folder", "");
         if (d.folder == null) d.folder = "";
+        d.pinned = o.optBoolean("pinned", false);
         d.strokes = Ink.strokesFromJson(o.optJSONArray("strokes"));
         d.tool = o.optString("tool", "pen");
 
@@ -367,6 +408,7 @@ public final class NoteStore {
         d.shapeSnap = o.optBoolean("shapeSnap", true);
         d.btnOcr = o.optBoolean("btnOcr", true);
         d.cursiveOcr = o.optBoolean("cursiveOcr", false);
+        d.ocrKeepInk = o.optBoolean("ocrKeepInk", false);
         d.autoConfThreshold = clampAutoConf((float) o.optDouble("autoConfThreshold", AUTO_CONF_DEFAULT));
         JSONObject paper = o.optJSONObject("paper");
         if (paper != null) {
@@ -518,6 +560,7 @@ public final class NoteStore {
         n.title = trimTitle(d.title + " 副本");
         n.updatedAt = System.currentTimeMillis();
         n.folder = d.folder == null ? "" : d.folder;
+        n.pinned = d.pinned;
         n.strokes = new ArrayList<>();
         for (Ink.Stroke s : d.strokes) n.strokes.add(s.copy());
         n.tool = d.tool;
@@ -535,6 +578,7 @@ public final class NoteStore {
         n.shapeSnap = d.shapeSnap;
         n.btnOcr = d.btnOcr;
         n.cursiveOcr = d.cursiveOcr;
+        n.ocrKeepInk = d.ocrKeepInk;
         n.autoConfThreshold = clampAutoConf(d.autoConfThreshold);
         n.paperStyle = d.paperStyle;
         n.paperColor = d.paperColor;
@@ -556,16 +600,153 @@ public final class NoteStore {
         return metaOf(d);
     }
 
+    /** 删除手稿 → 先移入回收站（trash/），可在库的回收站里恢复。 */
     public void delete(String id) {
-        if (id == null) return;
-        String[] extras = {".json", ".json.tmp", ".thumb.png", ".thumb.tmp"};
-        for (String e : extras) {
-            File f = new File(dir, id + e);
-            if (f.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
+        if (id == null || id.isEmpty()) return;
+        if (!trashDir.exists()) trashDir.mkdirs();
+        File j = new File(dir, id + ".json");
+        File tj = new File(trashDir, id + ".json");
+        if (j.exists()) {
+            if (tj.exists()) tj.delete();
+            if (!j.renameTo(tj)) {
+                try {
+                    copyFile(j, tj);
+                    j.delete();
+                } catch (Exception ignored) {
+                }
             }
         }
+        File th = new File(dir, id + ".thumb.png");
+        File tth = new File(trashDir, id + ".thumb.png");
+        if (th.exists()) {
+            if (tth.exists()) tth.delete();
+            if (!th.renameTo(tth)) {
+                try {
+                    copyFile(th, tth);
+                    th.delete();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        for (String e : new String[]{".json.tmp", ".thumb.tmp"}) {
+            File f = new File(dir, id + e);
+            if (f.exists()) f.delete();
+        }
+    }
+
+    /** 回收站手稿列表（按进入回收站的时间倒序；updatedAt 取文件修改时间）。 */
+    public List<Meta> listTrash() {
+        ArrayList<Meta> out = new ArrayList<>();
+        File[] files = trashDir == null ? null : trashDir.listFiles();
+        if (files != null) {
+            for (File f : files) {
+                String name = f.getName();
+                if (!name.endsWith(".json") || f.length() == 0) continue;
+                String s = readText(f);
+                if (s == null) continue;
+                try {
+                    JSONObject o = new JSONObject(s);
+                    Meta m = new Meta();
+                    m.id = name.substring(0, name.length() - 5);
+                    m.title = trimTitle(o.optString("title", "未命名"));
+                    m.updatedAt = f.lastModified();
+                    m.folder = o.optString("folder", "");
+                    if (m.folder == null) m.folder = "";
+                    m.pinned = o.optBoolean("pinned", false);
+                    JSONArray strokes = o.optJSONArray("strokes");
+                    m.count = strokes == null ? 0 : strokes.length();
+                    out.add(m);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        Collections.sort(out, new Comparator<Meta>() {
+            @Override
+            public int compare(Meta a, Meta b) {
+                return Long.compare(b.updatedAt, a.updatedAt);
+            }
+        });
+        return out;
+    }
+
+    public int trashCount() {
+        File[] files = trashDir == null ? null : trashDir.listFiles();
+        int n = 0;
+        if (files != null) {
+            for (File f : files) {
+                if (f.getName().endsWith(".json") && f.length() > 0) n++;
+            }
+        }
+        return n;
+    }
+
+    /** 从回收站恢复手稿；原 id 占用时改名恢复为新 id。返回恢复后的 Meta，失败返回 null。 */
+    public Meta restoreFromTrash(String id) {
+        if (id == null || id.isEmpty()) return null;
+        File tj = new File(trashDir, id + ".json");
+        if (!tj.exists()) return null;
+        String s = readText(tj);
+        if (s == null) return null;
+        String targetId = id;
+        while (jsonFile(targetId).exists()) targetId = genId();
+        File dst = jsonFile(targetId);
+        boolean ok = tj.renameTo(dst);
+        if (!ok) {
+            try {
+                copyFile(tj, dst);
+                tj.delete();
+                ok = true;
+            } catch (Exception ignored) {
+            }
+        }
+        if (!ok) return null;
+        File tth = new File(trashDir, id + ".thumb.png");
+        File th = thumbFile(targetId);
+        if (tth.exists()) {
+            if (th.exists()) th.delete();
+            if (!tth.renameTo(th)) {
+                try {
+                    copyFile(tth, th);
+                    tth.delete();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        NoteData d = read(targetId);
+        if (d == null) return null;
+        // 还原到已不存在的文件夹时退回未分类
+        if (d.folder != null && !d.folder.isEmpty() && !folderExists(d.folder)) {
+            d.folder = "";
+            writeJsonOnly(d);
+        }
+        return metaOf(d);
+    }
+
+    /** 彻底删除回收站里的一份手稿。 */
+    public void deleteForever(String id) {
+        if (id == null || id.isEmpty()) return;
+        for (String e : new String[]{".json", ".thumb.png"}) {
+            File f = new File(trashDir, id + e);
+            if (f.exists()) f.delete();
+        }
+    }
+
+    /** 清空回收站。 */
+    public void emptyTrash() {
+        File[] files = trashDir == null ? null : trashDir.listFiles();
+        if (files != null) {
+            for (File f : files) f.delete();
+        }
+    }
+
+    /** 置顶 / 取消置顶（不改 updatedAt，不重画缩略图）。 */
+    public boolean setPinned(String id, boolean pinned) {
+        if (id == null || id.isEmpty()) return false;
+        NoteData d = read(id);
+        if (d == null) return false;
+        if (d.pinned == pinned) return true;
+        d.pinned = pinned;
+        return writeJsonOnly(d);
     }
 
     /** 读取缩略图；不存在时按当前笔迹即时渲染并落盘。 */
@@ -784,6 +965,193 @@ public final class NoteStore {
             if (moveNote(id, target)) n++;
         }
         return n;
+    }
+
+    // ---------- 整库备份 / 恢复（zip，走 SAF 流，不需要存储权限） ----------
+    public static final class RestoreStats {
+        public int notes;
+        public int skipped;
+        public int failed;
+        public int folders;
+    }
+
+    private static void putZip(ZipOutputStream zos, String name, byte[] data) throws Exception {
+        ZipEntry e = new ZipEntry(name);
+        e.setTime(0L);
+        zos.putNextEntry(e);
+        zos.write(data);
+        zos.closeEntry();
+    }
+
+    /** 把整个手稿库打包成 zip 写到 out（manifest + folders.json + notes/*.json + notes/*.thumb.png）。不关闭 out。 */
+    public int writeBackup(OutputStream out) throws Exception {
+        ZipOutputStream zos = new ZipOutputStream(out);
+        File[] files = dir.listFiles();
+        int count = 0;
+        ArrayList<File> jsons = new ArrayList<>();
+        ArrayList<File> thumbs = new ArrayList<>();
+        if (files != null) {
+            for (File f : files) {
+                String n = f.getName();
+                if (n.endsWith(".json") && f.length() > 0) {
+                    jsons.add(f);
+                    count++;
+                } else if (n.endsWith(".thumb.png") && f.length() > 0) {
+                    thumbs.add(f);
+                }
+            }
+        }
+        JSONObject mf = new JSONObject();
+        mf.put("app", "sujian");
+        mf.put("kind", "library-backup");
+        mf.put("v", 1);
+        mf.put("exportedAt", System.currentTimeMillis());
+        mf.put("notes", count);
+        putZip(zos, "manifest.json", mf.toString().getBytes(StandardCharsets.UTF_8));
+        if (foldersFile.exists() && foldersFile.length() > 0) {
+            String ft = readText(foldersFile);
+            if (ft != null) putZip(zos, "folders.json", ft.getBytes(StandardCharsets.UTF_8));
+        }
+        for (File f : jsons) {
+            String txt = readText(f);
+            if (txt != null) putZip(zos, "notes/" + f.getName(), txt.getBytes(StandardCharsets.UTF_8));
+        }
+        for (File f : thumbs) {
+            try {
+                FileInputStream in = new FileInputStream(f);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int r;
+                while ((r = in.read(buf)) > 0) bos.write(buf, 0, r);
+                in.close();
+                putZip(zos, "notes/" + f.getName(), bos.toByteArray());
+            } catch (Exception ignored) {
+            }
+        }
+        zos.finish();
+        zos.flush();
+        return count;
+    }
+
+    private static boolean safeBackupId(String id) {
+        if (id == null || id.isEmpty() || id.length() > 64) return false;
+        for (int i = 0; i < id.length(); i++) {
+            char c = id.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 从整库备份 zip 恢复（合并式，不删现有数据）：
+     * 同 id 手稿按 updatedAt 取新，备份里的不会覆盖设备上更新的版本；缺的文件夹会补建。
+     * 不关闭 in。缩略图不恢复，打开列表时按需重画。
+     */
+    public RestoreStats restoreBackup(InputStream in, float density) {
+        RestoreStats st = new RestoreStats();
+        ZipInputStream zis = new ZipInputStream(in);
+        try {
+            ZipEntry e;
+            while ((e = zis.getNextEntry()) != null) {
+                String name = e.getName();
+                if (e.isDirectory() || name == null || name.contains("..")) {
+                    zis.closeEntry();
+                    continue;
+                }
+                if ("folders.json".equals(name)) {
+                    String s = readAllText(zis, 4 * 1024 * 1024);
+                    if (s != null) restoreFolders(s, st);
+                } else if (name.startsWith("notes/") && name.endsWith(".json")) {
+                    String base = name.substring("notes/".length(), name.length() - ".json".length());
+                    if (safeBackupId(base)) {
+                        String s = readAllText(zis, 64 * 1024 * 1024);
+                        if (s != null) restoreOneNote(base, s, st);
+                        else st.failed++;
+                    }
+                }
+                zis.closeEntry();
+            }
+        } catch (Exception ignored) {
+        }
+        return st;
+    }
+
+    private static String readAllText(InputStream in, long max) {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int r;
+            long total = 0;
+            while ((r = in.read(buf)) > 0) {
+                total += r;
+                if (total > max) return null;
+                bos.write(buf, 0, r);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private void restoreFolders(String json, RestoreStats st) {
+        try {
+            JSONObject root = new JSONObject(json);
+            JSONArray arr = root.optJSONArray("folders");
+            if (arr == null) return;
+            List<Folder> fs = listFolders();
+            boolean changed = false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                String id = o.optString("id", "");
+                if (id.isEmpty() || folderExists(id)) continue;
+                Folder nf = new Folder();
+                nf.id = id;
+                nf.name = uniqueFolderName(fs, o.optString("name", "文件夹"), null);
+                nf.createdAt = o.optLong("createdAt", System.currentTimeMillis());
+                fs.add(nf);
+                st.folders++;
+                changed = true;
+            }
+            if (changed) saveFolders(fs);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void restoreOneNote(String id, String raw, RestoreStats st) {
+        try {
+            String t = raw.trim();
+            if (!t.startsWith("{")) {
+                st.failed++;
+                return;
+            }
+            JSONObject o = new JSONObject(t);
+            if (!o.has("strokes")) {
+                st.failed++;
+                return;
+            }
+            NoteData d = fromJson(o);
+            long upd = o.optLong("updatedAt", System.currentTimeMillis());
+            NoteData cur = read(id);
+            if (cur != null && cur.updatedAt >= upd) {
+                st.skipped++;
+                return;
+            }
+            d.id = id;
+            d.updatedAt = upd;
+            if (d.title == null || d.title.trim().isEmpty()) d.title = "未命名";
+            if (d.folder != null && !d.folder.isEmpty() && !folderExists(d.folder)) d.folder = "";
+            if (writeJsonOnly(d)) {
+                File th = thumbFile(id);
+                if (th.exists()) th.delete();
+                st.notes++;
+            } else {
+                st.failed++;
+            }
+        } catch (Exception ex) {
+            st.failed++;
+        }
     }
 
     // ---------- 旧版存档迁移 ----------

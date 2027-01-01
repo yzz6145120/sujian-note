@@ -1,5 +1,7 @@
 package com.sujian.note;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BlendMode;
@@ -97,6 +99,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private boolean shapeSnap = true;      // 停笔图形规整
     private boolean btnOcr = true;         // 笔侧键单击：识别并转换最近写完的一句（默认开）
     private boolean cursiveOcr = false;    // 连笔 / 草书识别（宽容档参数）
+    private boolean ocrKeepInk = false;    // 识别后保留手写：只加隐形文字层（可搜索 / 导出 TXT），不替换笔迹
     private float autoConfThreshold = NoteStore.AUTO_CONF_DEFAULT; // 侧键识别：低于此置信度不转换、保留手写
 
     // ---------- 相机（lock 保护） ----------
@@ -165,7 +168,14 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     private int selScaleCorner = -1;
     private float selScaleAx, selScaleAy;
     private float selScaleDownSx, selScaleDownSy, selScaleStartDist = 1f, selScaleFactor = 1f;
+    // 选区旋转（拖顶部圆形手柄）：绕选区中心旋转
+    private boolean selRotActive;
+    private float selRotCx, selRotCy, selRotStartAng, selRotDelta;
+    private final HashMap<Long, Float> selRotOrig = new HashMap<>();
     private final HashMap<Long, float[]> selOrig = new HashMap<>();
+    // 跨手稿剪贴板（矢量笔迹 JSON）：系统剪贴板 + 进程内兜底
+    private static final String CLIP_PREFIX = "SUJIAN-STROKES:";
+    private static String clipStrokes;
     private boolean lassoActive;
     private float[] lassoXs = new float[128], lassoYs = new float[128];
     private int lassoN;
@@ -542,6 +552,25 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
     }
 
+    /** 方格 / 米字格 / 康奈尔 / 五线谱：世界坐标底纹，随相机平移缩放（共用 Paper 几何，导出同源）。 */
+    private void drawPaperTemplateLocked(Canvas c, int w, int h) {
+        if (vs <= 0f) return;
+        float wx0 = (0f - vtx) / vs, wx1 = (w - vtx) / vs;
+        float wy0 = (0f - vty) / vs, wy1 = (h - vty) / vs;
+        float[] seg = Paper.segments(paperStyle, wx0, wy0, wx1, wy1, 6f * density / vs);
+        if (seg.length == 0) return;
+        int bg = paperBgLocked();
+        linePaint.setColor(Ink.paperLineColor(bg));
+        linePaint.setStrokeWidth(1.05f * density);
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(Paint.Style.STROKE);
+        p.setColor(Ink.paperLineColor(bg));
+        p.setStrokeWidth(1.05f * density);
+        for (int i = 0; i + 3 < seg.length; i += 4) {
+            c.drawLine(seg[i] * vs + vtx, seg[i + 1] * vs + vty, seg[i + 2] * vs + vtx, seg[i + 3] * vs + vty, p);
+        }
+    }
+
     private void ensureDotsLocked(int w, int h) {
         int bg = paperBgLocked();
         if (dotsValid && dotsW == w && dotsH == h && dotsVs == vs && dotsVtx == vtx && dotsVty == vty
@@ -669,6 +698,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             if (!powerSave && dotCount > 0 && dotPts != null) {
                 c.drawPoints(dotPts, 0, dotCount * 2, dotPaint);
             }
+        } else if (paperStyle >= Ink.PAPER_GRID) {
+            if (!powerSave) drawPaperTemplateLocked(c, w, h);
         }
         ensureLayersLocked(w, h);
         if (layersDirty) rebuildLayersLocked();
@@ -767,16 +798,24 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             c.drawCircle(hx[i], hy[i], rr, selHandleFill);
             c.drawCircle(hx[i], hy[i], rr, selHandleStroke);
         }
+        // 顶部圆形旋转手柄（连线到上边中点）
+        float rcx = (l + r) * 0.5f, rcy = t - 30f * density;
+        c.drawLine(rcx, t, rcx, rcy, selHandleStroke);
+        float rr = selRotActive ? hr * 1.45f : hr * 1.15f;
+        c.drawCircle(rcx, rcy, rr, selHandleFill);
+        c.drawCircle(rcx, rcy, rr, selHandleStroke);
     }
 
-    /** 命中选区四角缩放手柄返回 0..3（TL,TR,BR,BL），否则 -1。需持有 lock。 */
+    /** 命中选区四角缩放手柄返回 0..3（TL,TR,BR,BL），旋转手柄返回 4，否则 -1。需持有 lock。 */
     private int handleAtLocked(float sx, float sy) {
         if (selIds.isEmpty()) return -1;
         if (!fillSelBoxScreenLocked(selBoxScratch)) return -1;
         float l = selBoxScratch[0], t = selBoxScratch[1], r = selBoxScratch[2], b = selBoxScratch[3];
+        float hit = 20f * density;
+        float rcx = (l + r) * 0.5f, rcy = t - 30f * density;
+        if (Ink.dist(sx, sy, rcx, rcy) <= hit) return 4;
         float[] hx = {l, r, r, l};
         float[] hy = {t, t, b, b};
-        float hit = 20f * density;
         int best = -1;
         float bestD = hit;
         for (int i = 0; i < 4; i++) {
@@ -1256,6 +1295,11 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         }
         if (tool == TOOL_SELECT) {
             int handle = handleAtLocked(sx, sy);
+            if (handle == 4) {
+                lastSelDownTime = 0;
+                beginSelRotateLocked(sx, sy);
+                return;
+            }
             if (handle >= 0) {
                 lastSelDownTime = 0;
                 beginSelScaleLocked(handle, sx, sy);
@@ -1449,6 +1493,18 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             return;
         }
         if (tool == TOOL_SELECT) {
+            if (selRotActive) {
+                float csx = selRotCx * vs + vtx, csy = selRotCy * vs + vty;
+                float ang = (float) Math.atan2(sy - csy, sx - csx);
+                float d = ang - selRotStartAng;
+                while (d > (float) Math.PI) d -= (float) (Math.PI * 2);
+                while (d < -(float) Math.PI) d += (float) (Math.PI * 2);
+                if (Math.abs(d - selRotDelta) > 0.0005f) {
+                    selRotDelta = d;
+                    applySelRotateLocked(d);
+                }
+                return;
+            }
             if (selScaleActive) {
                 float asx = selScaleAx * vs + vtx, asy = selScaleAy * vs + vty;
                 float f = Ink.dist(sx, sy, asx, asy) / Math.max(1f, selScaleStartDist);
@@ -1532,6 +1588,25 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             return;
         }
         if (tool == TOOL_SELECT) {
+            if (selRotActive) {
+                boolean changed = Math.abs(selRotDelta) > 0.01f;
+                selRotActive = false;
+                selRotDelta = 0f;
+                selOrig.clear();
+                selRotOrig.clear();
+                if (changed) {
+                    commitPendingHistoryLocked();
+                    markUnsavedLocked();
+                    scheduleSaveLocked();
+                    toastLocked("已旋转选区");
+                } else {
+                    pendingSnap = null;
+                }
+                notifyContentLocked();
+                dirty = true;
+                lock.notifyAll();
+                return;
+            }
             if (selScaleActive) {
                 boolean changed = Math.abs(selScaleFactor - 1f) > 0.001f;
                 selScaleActive = false;
@@ -1608,7 +1683,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         erasing = false;
         if (wasTemp) fireTool();
         if (penDown) {
-            if (selDragActive || selDragPending) {
+            if (selDragActive || selDragPending || selScaleActive || selRotActive) {
                 restoreSelOriginalLocked();
             }
             live = null;
@@ -1618,6 +1693,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             selScaleActive = false;
             selScaleCorner = -1;
             selScaleFactor = 1f;
+            selRotActive = false;
+            selRotDelta = 0f;
+            selRotOrig.clear();
             lassoActive = false;
             selOrig.clear();
             pendingSnap = null;
@@ -1657,6 +1735,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         boolean changed = false;
         if (eraserWhole) {
             for (int i = strokes.size() - 1; i >= 0; i--) {
+                if (strokes.get(i).hidden) continue;
                 if (Ink.touchCapsule(strokes.get(i), cx, cy, cn, r)) {
                     strokes.remove(i);
                     changed = true;
@@ -1665,6 +1744,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         } else {
             ArrayList<Ink.Stroke> out = new ArrayList<>(strokes.size() + 4);
             for (Ink.Stroke s : strokes) {
+                if (s.hidden) { out.add(s); continue; }
                 List<Ink.Stroke> parts = Ink.eraseCapsule(s, cx, cy, cn, r);
                 if (parts == null) {
                     out.add(s);
@@ -1735,6 +1815,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         selIds.clear();
         int cnt = 0;
         for (Ink.Stroke s : strokes) {
+            if (s.hidden) continue;
             if (Ink.hitLasso(s, xs, ys, m)) {
                 selIds.add(s.id);
                 cnt++;
@@ -1766,6 +1847,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         selIds.clear();
         int cnt = 0;
         for (Ink.Stroke s : strokes) {
+            if (s.hidden) continue;
             if (Ink.hitLasso(s, xs, ys, l.n)) {
                 selIds.add(s.id);
                 cnt++;
@@ -1802,6 +1884,8 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             if (o == null) continue;
             int len = Math.min(o.length, s.pts.length);
             System.arraycopy(o, 0, s.pts, 0, len);
+            Float r0 = selRotOrig.get(s.id);
+            if (r0 != null) s.rot = r0;
             Ink.invalidate(s);
         }
         layersDirty = true;
@@ -1815,6 +1899,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         selScaleActive = false;
         selScaleCorner = -1;
         selScaleFactor = 1f;
+        selRotActive = false;
+        selRotDelta = 0f;
+        selRotOrig.clear();
         selOrig.clear();
         selDx = 0f;
         selDy = 0f;
@@ -1867,6 +1954,87 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             Ink.invalidate(s);
         }
         layersDirty = true;
+    }
+
+    // ----- 选区旋转 -----
+    private void beginSelRotateLocked(float sx, float sy) {
+        float[] b = new float[4];
+        if (!fillSelBoxScreenLocked(b)) return;
+        selRotCx = toWorldX((b[0] + b[2]) * 0.5f);
+        selRotCy = toWorldY((b[1] + b[3]) * 0.5f);
+        float csx = selRotCx * vs + vtx, csy = selRotCy * vs + vty;
+        selRotStartAng = (float) Math.atan2(sy - csy, sx - csx);
+        selRotDelta = 0f;
+        selRotActive = true;
+        selOrig.clear();
+        selRotOrig.clear();
+        for (Ink.Stroke s : strokes) {
+            if (selIds.contains(s.id)) {
+                selOrig.put(s.id, s.pts.clone());
+                selRotOrig.put(s.id, s.rot);
+            }
+        }
+        selDragPending = false;
+        selDragActive = false;
+        selScaleActive = false;
+        pendingSnap = Ink.strokesToJsonString(strokes);
+        hapticLocked(3);
+    }
+
+    /** 绕 (selRotCx, selRotCy) 把选区旋转 delta 弧度（基于按下时的原始点列，避免累积误差）。 */
+    private void applySelRotateLocked(float delta) {
+        float cos = (float) Math.cos(delta), sin = (float) Math.sin(delta);
+        for (Ink.Stroke s : strokes) {
+            if (!selIds.contains(s.id)) continue;
+            float[] o = selOrig.get(s.id);
+            if (o == null) continue;
+            int len = Math.min(o.length, s.pts.length);
+            for (int i = 0; i + 2 < len; i += 3) {
+                float dx = o[i] - selRotCx, dy = o[i + 1] - selRotCy;
+                s.pts[i] = selRotCx + dx * cos - dy * sin;
+                s.pts[i + 1] = selRotCy + dx * sin + dy * cos;
+                s.pts[i + 2] = o[i + 2];
+            }
+            if (s.type == Ink.TYPE_TEXT) {
+                Float r0 = selRotOrig.get(s.id);
+                s.rot = (r0 == null ? 0f : r0) + delta;
+            }
+            Ink.invalidate(s);
+        }
+        layersDirty = true;
+    }
+
+    /** 以选区中心为基准旋转（供菜单 / 快捷按钮调用，一次 15°，可撤销）。 */
+    public void rotateSelectionBy(float deg) {
+        if (Math.abs(deg) < 0.01f) return;
+        float delta = (float) Math.toRadians(deg);
+        synchronized (lock) {
+            if (selIds.isEmpty()) return;
+            float[] bb = Ink.pointsBBox(strokes, selIds);
+            if (bb == null) return;
+            float cx = (bb[0] + bb[2]) * 0.5f, cy = (bb[1] + bb[3]) * 0.5f;
+            float cos = (float) Math.cos(delta), sin = (float) Math.sin(delta);
+            pushHistoryLocked();
+            for (Ink.Stroke s : strokes) {
+                if (!selIds.contains(s.id)) continue;
+                for (int k = 0; k < s.n; k++) {
+                    int i = k * 3;
+                    float dx = s.pts[i] - cx, dy = s.pts[i + 1] - cy;
+                    s.pts[i] = cx + dx * cos - dy * sin;
+                    s.pts[i + 1] = cy + dx * sin + dy * cos;
+                }
+                if (s.type == Ink.TYPE_TEXT) s.rot += delta;
+                Ink.invalidate(s);
+            }
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            notifyContentLocked();
+            dirty = true;
+            lock.notifyAll();
+            toastLocked("选区旋转 " + Math.round(deg) + "°");
+        }
+        hapticLocked(6);
     }
 
     /** 以选区包围盒中心为基准等比缩放（供菜单 / 快捷按钮调用，可撤销）。 */
@@ -2159,6 +2327,9 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         selScaleActive = false;
         selScaleCorner = -1;
         selScaleFactor = 1f;
+        selRotActive = false;
+        selRotDelta = 0f;
+        selRotOrig.clear();
         lassoActive = false;
         live = null;
         closureCand = false;
@@ -2238,6 +2409,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         d.shapeSnap = shapeSnap;
         d.btnOcr = btnOcr;
         d.cursiveOcr = cursiveOcr;
+        d.ocrKeepInk = ocrKeepInk;
         d.autoConfThreshold = autoConfThreshold;
         d.paperStyle = paperStyle;
         d.paperColor = paperColor;
@@ -2381,6 +2553,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
             shapeSnap = n.shapeSnap;
             btnOcr = n.btnOcr;
             cursiveOcr = n.cursiveOcr;
+            ocrKeepInk = n.ocrKeepInk;
             autoConfThreshold = NoteStore.clampAutoConf(n.autoConfThreshold);
             lastInkStrokeId = -1;
             ocrWatermark = Ink.newId();  // 载入手稿时已有笔迹全部算「旧内容」，只识别之后新写的
@@ -2859,6 +3032,123 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         toastLocked("已复制 " + cnt + " 笔");
     }
 
+    /** 在当前视口中心插入一个键盘输入的文字对象（字号 46 世界单位，颜色随当前画笔），并选中它方便拖动。 */
+    public void insertText(String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        synchronized (lock) {
+            Ink.initTextFont(ctx);
+            String txt = text.replace("\r", "").replace("\n", " ");
+            float fs = 46f;
+            float cwx = toWorldX(sw * 0.5f), cwy = toWorldY(sh * 0.5f);
+            float w = Ink.textAdvance(txt, fs);
+            float[] tb = new float[4];
+            Ink.Stroke probe = Ink.makeTextStrokeAligned(txt, 0f, 0f, fs, Ink.parseColor(penColor));
+            Ink.textBox(probe, tb);
+            float inkH = Math.max(1f, tb[3] - tb[1]);
+            float left = cwx - w * 0.5f;
+            float baseY = cwy - inkH * 0.5f - tb[1];
+            pushHistoryLocked();
+            Ink.Stroke t = Ink.makeTextStrokeAligned(txt, left, baseY, fs, Ink.parseColor(penColor));
+            strokes.add(t);
+            selIds.clear();
+            selIds.add(t.id);
+            cancelSelInteractionLocked();
+            tool = TOOL_SELECT;
+            live = null;
+            closureCand = false;
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            fireTool();
+            notifyContentLocked();
+            dirty = true;
+            lock.notifyAll();
+        }
+        hapticLocked(6);
+        toastLocked("已插入文字 · 可拖动 / 缩放手柄 / 顶部手柄旋转 · 双击改字");
+    }
+
+    /** 把当前选区复制到剪贴板（矢量 JSON，可跨手稿粘贴）。 */
+    public int copySelection() {
+        int cnt;
+        synchronized (lock) {
+            ArrayList<Ink.Stroke> part = new ArrayList<>();
+            for (Ink.Stroke s : strokes) {
+                if (selIds.contains(s.id) && !s.hidden) part.add(s);
+            }
+            cnt = part.size();
+            if (cnt == 0) return 0;
+            clipStrokes = Ink.strokesToJsonString(part);
+        }
+        try {
+            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("素笺笔迹", CLIP_PREFIX + clipStrokes));
+        } catch (Throwable ignored) {
+        }
+        toastLocked("已复制 " + cnt + " 笔 · 可到其他手稿粘贴");
+        return cnt;
+    }
+
+    /** 粘贴剪贴板里的笔迹（偏移 +22，选中新笔迹，算一步撤销）。返回粘贴笔数。 */
+    public int pasteFromClipboard() {
+        String json = clipStrokes;
+        if (json == null || json.isEmpty()) {
+            try {
+                ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && cm.hasPrimaryClip() && cm.getPrimaryClip() != null
+                        && cm.getPrimaryClip().getItemCount() > 0) {
+                    CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(ctx);
+                    if (cs != null) {
+                        String s = cs.toString();
+                        int k = s.indexOf(CLIP_PREFIX);
+                        if (k >= 0) json = s.substring(k + CLIP_PREFIX.length());
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (json == null || json.isEmpty()) {
+            toastLocked("剪贴板里没有笔迹 · 先选中再复制");
+            return 0;
+        }
+        int cnt;
+        synchronized (lock) {
+            cancelAutoBeautifyLocked();
+            ArrayList<Ink.Stroke> part = Ink.strokesFromJsonString(json);
+            if (part.isEmpty()) return 0;
+            pushHistoryLocked();
+            ArrayList<Ink.Stroke> added = new ArrayList<>();
+            for (Ink.Stroke o : part) {
+                Ink.Stroke c = o.copy();
+                c.id = Ink.newId();
+                for (int i = 0; i < c.n; i++) {
+                    c.pts[i * 3] += Ink.COPY_OFFSET;
+                    c.pts[i * 3 + 1] += Ink.COPY_OFFSET;
+                }
+                c.path = null;
+                c.pathValid = false;
+                strokes.add(c);
+                added.add(c);
+            }
+            cnt = added.size();
+            selIds.clear();
+            for (Ink.Stroke c : added) selIds.add(c.id);
+            cancelSelInteractionLocked();
+            tool = TOOL_SELECT;
+            live = null;
+            layersDirty = true;
+            markUnsavedLocked();
+            scheduleSaveLocked();
+            fireTool();
+            notifyContentLocked();
+            dirty = true;
+            lock.notifyAll();
+        }
+        hapticLocked(6);
+        toastLocked("已粘贴 " + cnt + " 笔");
+        return cnt;
+    }
+
     /** 给选区内指定类型笔迹改色（可撤销）。 */
     public void recolorSelection(String hex, boolean penToo, boolean hlToo) {
         int color = Ink.parseColor(hex) | 0xFF000000;
@@ -2970,6 +3260,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         synchronized (lock) {
             if (strokes.isEmpty() || frame.scale <= 0f) return 0;
             Ink.initTextFont(ctx);
+            if (ocrKeepInk) return applyOcrHiddenLocked(frame, lineList, minStrokeId);
             final int n = lineList.size();
             float[] lx0 = new float[n], ly0 = new float[n], lx1 = new float[n], ly1 = new float[n];
             String[] ltext = new String[n];
@@ -3087,6 +3378,84 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         return placed;
     }
 
+    /**
+     * 保留手写模式（ocrKeepInk）：不删任何手写笔迹，只为识别出的每一行加一个隐形文字层
+     * （TYPE_TEXT + hidden）：看不见、不选中、不影响导出图，但能全文搜索和导出纯文字稿 TXT。
+     * 返回新增的文字层行数。
+     */
+    private int applyOcrHiddenLocked(NoteView.OcrFrame frame, List<HandwritingOcr.Line> lineList, long minStrokeId) {
+        final int n = lineList.size();
+        float[][] box = new float[n][4];
+        String[] txt = new String[n];
+        int valid = 0;
+        for (int i = 0; i < n; i++) {
+            HandwritingOcr.Line ln = lineList.get(i);
+            if (ln == null || ln.text == null) continue;
+            String t = ln.text.trim();
+            if (t.isEmpty()) continue;
+            box[valid][0] = frame.x0 + ln.x0 / frame.scale;
+            box[valid][1] = frame.y0 + ln.y0 / frame.scale;
+            box[valid][2] = frame.x0 + (ln.x1 + 1) / frame.scale;
+            box[valid][3] = frame.y0 + (ln.y1 + 1) / frame.scale;
+            txt[valid] = t;
+            valid++;
+        }
+        if (valid == 0) return 0;
+        int[] lineColors = new int[valid];
+        float[] lineWSum = new float[valid];
+        int[] lineWCnt = new int[valid];
+        for (int k = 0; k < valid; k++) lineColors[k] = -1;
+        float[] sb = new float[4];
+        for (int i = 0; i < strokes.size(); i++) {
+            Ink.Stroke st = strokes.get(i);
+            if (st == null || st.hidden || st.type != Ink.TYPE_PEN || st.n <= 0) continue;
+            if (minStrokeId > 0 && st.id <= minStrokeId) continue;
+            Ink.pointBBox(st, sb);
+            float cx = (sb[0] + sb[2]) * 0.5f, cy = (sb[1] + sb[3]) * 0.5f;
+            int hit = -1;
+            for (int k = 0; k < valid; k++) {
+                float h = Math.max(1f, box[k][3] - box[k][1]);
+                float m = h * 0.18f;
+                if (cx >= box[k][0] - m && cx <= box[k][2] + m && cy >= box[k][1] - m && cy <= box[k][3] + m) {
+                    hit = k;
+                    break;
+                }
+            }
+            if (hit < 0) continue;
+            if (st.pts != null && st.n > 0) {
+                int pn = Math.min(st.n, st.pts.length / 3);
+                for (int q = 0; q < pn; q++) {
+                    lineWSum[hit] += Ink.widthAt(Ink.TYPE_PEN, st.size, st.pts[q * 3 + 2]);
+                    lineWCnt[hit]++;
+                }
+            }
+            int col = st.color & 0xFFFFFF;
+            if (lineColors[hit] == -1) lineColors[hit] = col;
+            else if (lineColors[hit] != col) lineColors[hit] = col;
+        }
+        cancelAutoBeautifyLocked();
+        pushHistoryLocked();
+        for (int k = 0; k < valid; k++) {
+            int color = lineColors[k] >= 0 ? (0xFF000000 | lineColors[k]) : Ink.parseColor(Ink.PEN_COLORS[0]);
+            float avgW = lineWCnt[k] > 0 ? lineWSum[k] / lineWCnt[k] : Ink.widthAt(Ink.TYPE_PEN, 1, 0.6f);
+            float fs = avgW * FS_PER_STROKE_W;
+            if (fs < 14f) fs = 14f;
+            if (fs > 220f) fs = 220f;
+            Ink.Stroke t = Ink.makeTextStrokeSized(txt[k], box[k][0], box[k][1],
+                    box[k][2] - box[k][0], box[k][3] - box[k][1], fs, color);
+            t.hidden = true;
+            strokes.add(t);
+        }
+        layersDirty = true;
+        markUnsavedLocked();
+        scheduleSaveLocked();
+        notifyContentLocked();
+        dirty = true;
+        lock.notifyAll();
+        hapticLocked(8);
+        return valid;
+    }
+
     /** 两个框的纵向中心差是否算「同一行」：按较高的一方算容差，避免把上下相邻行错当成同一行。 */
     private static boolean sameRowY(float tcy, float th, float ncy, float nh) {
         float ref = Math.max(th, nh);
@@ -3194,7 +3563,7 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
         float[] b = new float[4];
         for (int i = strokes.size() - 1; i >= 0; i--) {
             Ink.Stroke st = strokes.get(i);
-            if (st == null || st.type != Ink.TYPE_TEXT || st.text == null || st.text.isEmpty()) continue;
+            if (st == null || st.hidden || st.type != Ink.TYPE_TEXT || st.text == null || st.text.isEmpty()) continue;
             Ink.textBox(st, b);
             if (wx >= b[0] - pad && wx <= b[2] + pad && wy >= b[1] - pad && wy <= b[3] + pad) return st;
         }
@@ -3281,6 +3650,21 @@ public class NoteView extends SurfaceView implements SurfaceHolder.Callback, Run
     public String exportPlainText() {
         synchronized (lock) {
             return Ink.plainText(strokes);
+        }
+    }
+
+    /** 识别后保留手写：只生成隐形文字层（供搜索 / TXT 导出），不替换笔迹。 */
+    public boolean isOcrKeepInk() {
+        synchronized (lock) {
+            return ocrKeepInk;
+        }
+    }
+
+    public void setOcrKeepInk(boolean on) {
+        synchronized (lock) {
+            ocrKeepInk = on;
+            markUnsavedLocked();
+            scheduleSaveLocked();
         }
     }
 

@@ -67,6 +67,11 @@ public final class Ink {
     public static final int PAPER_DOT = 0;
     public static final int PAPER_RULED = 1;
     public static final int PAPER_PLAIN = 2;
+    public static final int PAPER_GRID = 3;     // 方格
+    public static final int PAPER_MI = 4;       // 米字格
+    public static final int PAPER_CORNELL = 5;  // 康奈尔（横格 + 左提示栏）
+    public static final int PAPER_STAFF = 6;    // 五线谱
+    public static final int PAPER_STYLE_MAX = 6;
     public static final String PAPER_DEFAULT = "#f6f1e6";
     /** 常用纸色预设（浅色系，保证墨迹与荧光笔都清晰）。 */
     public static final String[] PAPER_PRESETS = {
@@ -137,6 +142,10 @@ public final class Ink {
         public float[] pts;  // x, y, p 三元组（世界坐标 + 0..1 压感）；TYPE_TEXT 时为 {x, y, 字号}
         public int n;        // 点数
         public String text;  // TYPE_TEXT 的文字内容（其余类型为 null）
+        /** 文本对象旋转角（弧度，绕锚点 pts[0],pts[1] 顺时针）；其余类型为 0。 */
+        public float rot;
+        /** 文字层：true = 仅用于检索 / 纯文字稿导出，不绘制、不参与导出包围盒（识别保留手写模式用）。 */
+        public boolean hidden;
 
         // 渲染缓存（世界坐标路径；修改笔迹后需 invalidate）
         public transient Path path;
@@ -170,6 +179,8 @@ public final class Ink {
             c.tp = tp;
             c.n = n;
             c.text = text;
+            c.rot = rot;
+            c.hidden = hidden;
             if (pts != null) {
                 c.pts = new float[Math.max(3, n * 3)];
                 System.arraycopy(pts, 0, c.pts, 0, Math.min(pts.length, n * 3));
@@ -231,7 +242,7 @@ public final class Ink {
         return fs > 1f ? fs : 24f;
     }
 
-    /** TYPE_TEXT 的墨迹包围盒 [l, t, r, b]（世界坐标）；空文本返回 0 框。 */
+    /** TYPE_TEXT 的墨迹包围盒 [l, t, r, b]（世界坐标，已考虑旋转角）；空文本返回 0 框。 */
     public static void textBox(Stroke s, float[] out) {
         out[0] = out[1] = out[2] = out[3] = 0f;
         if (s == null || s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
@@ -239,21 +250,37 @@ public final class Ink {
         Paint p = textPaint();
         p.setTextSize(fs);
         float x = s.pts[0], y = s.pts[1];
-        Rect r = new Rect();
-        p.getTextBounds(s.text, 0, s.text.length(), r);
-        if (r.width() <= 0 || r.height() <= 0) {
+        float l, t, r, b;
+        Rect rc = new Rect();
+        p.getTextBounds(s.text, 0, s.text.length(), rc);
+        if (rc.width() <= 0 || rc.height() <= 0) {
             float w = p.measureText(s.text);
             Paint.FontMetrics fm = p.getFontMetrics();
-            out[0] = x;
-            out[1] = y + fm.ascent;
-            out[2] = x + w;
-            out[3] = y + fm.descent;
+            l = x; t = y + fm.ascent; r = x + w; b = y + fm.descent;
+        } else {
+            l = x + rc.left; t = y + rc.top; r = x + rc.right; b = y + rc.bottom;
+        }
+        if (s.rot != 0f) {
+            float cos = (float) Math.cos(s.rot), sin = (float) Math.sin(s.rot);
+            float[] cx = {l, r, r, l};
+            float[] cy = {t, t, b, b};
+            float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE, maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
+            for (int i = 0; i < 4; i++) {
+                float dx = cx[i] - x, dy = cy[i] - y;
+                float nx = x + dx * cos - dy * sin;
+                float ny = y + dx * sin + dy * cos;
+                if (nx < minx) minx = nx;
+                if (nx > maxx) maxx = nx;
+                if (ny < miny) miny = ny;
+                if (ny > maxy) maxy = ny;
+            }
+            out[0] = minx; out[1] = miny; out[2] = maxx; out[3] = maxy;
             return;
         }
-        out[0] = x + r.left;
-        out[1] = y + r.top;
-        out[2] = x + r.right;
-        out[3] = y + r.bottom;
+        out[0] = l;
+        out[1] = t;
+        out[2] = r;
+        out[3] = b;
     }
 
     /**
@@ -475,8 +502,7 @@ public final class Ink {
     }
 
     public static int clampPaperStyle(int s) {
-        if (s == PAPER_RULED) return PAPER_RULED;
-        if (s == PAPER_PLAIN) return PAPER_PLAIN;
+        if (s >= PAPER_DOT && s <= PAPER_STYLE_MAX) return s;
         return PAPER_DOT;
     }
 
@@ -807,11 +833,18 @@ public final class Ink {
     public static void drawStroke(Canvas c, Stroke s, Paint paint) {
         paint.setStyle(Paint.Style.FILL);
         if (s.type == TYPE_TEXT) {
-            if (s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
+            if (s.hidden || s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
             paint.setTypeface(textTypeface != null ? textTypeface : Typeface.SERIF);
             paint.setTextSize(textSizeOf(s));
             paint.setAntiAlias(true);
-            c.drawText(s.text, s.pts[0], s.pts[1], paint);
+            if (s.rot != 0f) {
+                c.save();
+                c.rotate((float) Math.toDegrees(s.rot), s.pts[0], s.pts[1]);
+                c.drawText(s.text, s.pts[0], s.pts[1], paint);
+                c.restore();
+            } else {
+                c.drawText(s.text, s.pts[0], s.pts[1], paint);
+            }
             return;
         }
         if (s.n <= 0) return;
@@ -955,6 +988,7 @@ public final class Ink {
         boolean hasDots = style == PAPER_DOT && kx1 >= kx0 && ky1 >= ky0;
         int ly0 = (int) Math.floor(y0 / LINE_SPACING);
         boolean hasLines = style == PAPER_RULED;
+        boolean hasTemplate = style == PAPER_GRID || style == PAPER_MI || style == PAPER_CORNELL || style == PAPER_STAFF;
         StringBuilder sb = new StringBuilder(4096 + strokes.size() * 900);
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         sb.append("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"").append(svgN(w))
@@ -1003,16 +1037,25 @@ public final class Ink {
                     .append("\" width=\"").append(svgN(w)).append("\" height=\"").append(svgN(h))
                     .append("\" fill=\"url(#ruled)\"/>\n");
         }
+        if (hasTemplate) {
+            String pd = Paper.svgPath(style, x0, y0, x1, y1, 1.2f);
+            if (!pd.isEmpty()) {
+                int lc = paperLineColor(pbg);
+                sb.append("<path d=\"").append(pd).append("\" fill=\"none\" stroke=\"")
+                        .append(toHex(lc & 0xFFFFFF)).append("\" stroke-opacity=\"")
+                        .append(svgN(((lc >>> 24) & 0xFF) / 255f)).append("\" stroke-width=\"1.05\"/>\n");
+            }
+        }
         // 荧光笔层（先画，正片叠底 + 半透明）
         sb.append("<g style=\"mix-blend-mode:multiply\" fill-opacity=\"").append(svgN(HL_ALPHA)).append("\">\n");
         for (Stroke s : strokes) {
-            if (s != null && s.type == TYPE_HL) appendSvgStroke(sb, s);
+            if (s != null && !s.hidden && s.type == TYPE_HL) appendSvgStroke(sb, s);
         }
         sb.append("</g>\n");
         // 墨迹层
         sb.append("<g>\n");
         for (Stroke s : strokes) {
-            if (s == null) continue;
+            if (s == null || s.hidden) continue;
             if (s.type == TYPE_TEXT) appendSvgText(sb, s);
             else if (s.type != TYPE_HL) appendSvgStroke(sb, s);
         }
@@ -1035,6 +1078,11 @@ public final class Ink {
             tp.getTextPath(s.text, 0, s.text.length(), s.pts[0], s.pts[1], p);
             float[] approx = p.approximate(0.3f);
             if (approx == null || approx.length < 6) return;
+            boolean rotated = s.rot != 0f;
+            if (rotated) {
+                sb.append("<g transform=\"rotate(").append(svgN((float) Math.toDegrees(s.rot))).append(' ')
+                        .append(svgN(s.pts[0])).append(' ').append(svgN(s.pts[1])).append(")\">\n");
+            }
             StringBuilder d = new StringBuilder(approx.length * 6);
             float prev = -1f;
             for (int i = 0; i + 2 < approx.length; i += 3) {
@@ -1049,6 +1097,7 @@ public final class Ink {
             sb.append("<path d=\"").append(d).append("\" fill=\"#")
                     .append(String.format(Locale.US, "%06x", s.color & 0xFFFFFF))
                     .append("\" fill-rule=\"nonzero\"/>\n");
+            if (rotated) sb.append("</g>\n");
         } catch (Throwable ignored) {
         }
     }
@@ -1137,6 +1186,24 @@ public final class Ink {
             }
         }
 
+        if (!powerSave && (style == PAPER_GRID || style == PAPER_MI || style == PAPER_CORNELL || style == PAPER_STAFF)) {
+            float[] seg = Paper.segments(style, x0, y0, x1, y1, 4.5f);
+            if (seg.length > 0) {
+                Paint tp = new Paint(Paint.ANTI_ALIAS_FLAG);
+                tp.setColor(paperLineColor(pbg));
+                tp.setStyle(Paint.Style.STROKE);
+                tp.setStrokeWidth(1.05f * s);
+                float[] fa = new float[seg.length];
+                for (int i = 0; i + 3 < seg.length; i += 4) {
+                    fa[i] = (seg[i] - x0) * s;
+                    fa[i + 1] = (seg[i + 1] - y0) * s;
+                    fa[i + 2] = (seg[i + 2] - x0) * s;
+                    fa[i + 3] = (seg[i + 3] - y0) * s;
+                }
+                c.drawLines(fa, 0, fa.length, tp);
+            }
+        }
+
         c.save();
         // 先缩放再平移（平移量是世界单位）：屏幕坐标 = (世界坐标 - (x0,y0)) * s
         c.scale(s, s);
@@ -1148,7 +1215,7 @@ public final class Ink {
         p.setAlpha(Math.round(HL_ALPHA * 255f));
         p.setBlendMode(android.graphics.BlendMode.MULTIPLY);
         for (Stroke st : strokes) {
-            if (st == null || st.type != TYPE_HL || st.n <= 0) continue;
+            if (st == null || st.hidden || st.type != TYPE_HL || st.n <= 0) continue;
             p.setColor(st.color | 0xFF000000);
             p.setAlpha(Math.round(HL_ALPHA * 255f));
             drawStroke(c, st, p);
@@ -1157,7 +1224,7 @@ public final class Ink {
         p.setBlendMode(android.graphics.BlendMode.SRC_OVER);
         p.setAlpha(255);
         for (Stroke st : strokes) {
-            if (st == null || st.type == TYPE_HL || st.n <= 0) continue;
+            if (st == null || st.hidden || st.type == TYPE_HL || st.n <= 0) continue;
             if (st.type != TYPE_PEN && st.type != TYPE_TEXT) continue;
             p.setColor(st.color | 0xFF000000);
             drawStroke(c, st, p);
@@ -1226,7 +1293,7 @@ public final class Ink {
         float[] b = new float[4];
         boolean any = false;
         for (Stroke s : list) {
-            if (s.n <= 0) continue;
+            if (s.n <= 0 || s.hidden) continue;
             bboxOf(s, b);
             any = true;
             if (b[0] < minx) minx = b[0];
@@ -1432,6 +1499,8 @@ public final class Ink {
         }
         o.put("p", p);
         if (s.type == TYPE_TEXT) o.put("x", s.text == null ? "" : s.text);
+        if (s.rot != 0f) o.put("r", Math.round(s.rot * 10000f) / 10000.0);
+        if (s.hidden) o.put("h", true);
         return o;
     }
 
@@ -1444,6 +1513,8 @@ public final class Ink {
         s.size = clampSize(o.optInt("s", 0));
         s.tp = o.optInt("tp", 0);
         if (s.type == TYPE_TEXT) s.text = o.optString("x", "");
+        s.rot = (float) o.optDouble("r", 0);
+        s.hidden = o.optBoolean("h", false);
         JSONArray p = o.optJSONArray("p");
         if (p != null) {
             int triples = p.length() / 3;
@@ -1553,13 +1624,27 @@ public final class Ink {
                 }
             }
         }
+        if (style == PAPER_GRID || style == PAPER_MI || style == PAPER_CORNELL || style == PAPER_STAFF) {
+            float wx0 = (0f - tx) / sc, wx1 = (w - tx) / sc;
+            float wy0 = (0f - ty) / sc, wy1 = (h - ty) / sc;
+            float[] seg = Paper.segments(style, wx0, wy0, wx1, wy1, 3f / Math.max(sc, 0.0001f));
+            if (seg.length > 0) {
+                Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
+                pp.setColor(paperLineColor(pbg));
+                pp.setStyle(Paint.Style.STROKE);
+                pp.setStrokeWidth(1f);
+                for (int i = 0; i + 3 < seg.length; i += 4) {
+                    c.drawLine(seg[i] * sc + tx, seg[i + 1] * sc + ty, seg[i + 2] * sc + tx, seg[i + 3] * sc + ty, pp);
+                }
+            }
+        }
         if (bb != null && strokes != null) {
             c.save();
             c.translate(tx, ty);
             c.scale(sc, sc);
             Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             for (Stroke s : strokes) {
-                if (s == null) continue;
+                if (s == null || s.hidden) continue;
                 if (s.type == TYPE_HL) {
                     p.setColor(s.color | 0xFF000000);
                     p.setAlpha(Math.round(HL_ALPHA * 255f));
