@@ -1,7 +1,7 @@
 # 素笺（Sujian）· OPPO Pad Mini 手写笔记
 
 本地优先、不联网的原生 Android 手写笔记 App（纯 Java，无 Gradle / AndroidX / Kotlin；唯一第三方运行时是 ONNX Runtime，只用于手写识别 Beta 在设备本地推理）。
-包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.10.0 · 权限只有 `VIBRATE`（无网络权限）。
+包名 `com.sujian.note` · minSdk 29 · targetSdk 35 · versionName 1.11.0 · 权限只有 `VIBRATE`（无网络权限）。
 
 ## 功能一览
 
@@ -52,6 +52,13 @@
 - **设备适配**：沉浸隐藏系统栏、挖孔全屏、`preferredDisplayModeId` 选最高刷新率（144Hz），省电模式切 60Hz 并关底纹 / 高光；横竖屏均自适应（顶栏标题限宽、工具弹层与右侧面板按屏宽收紧、弹层打开时暂隐 HUD 与选区条防遮挡）。
 - **快捷键**：Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Ctrl+Y；P/H/E/V/S；1/2/4；[ ]；T；0；F；+/-；Esc。
 
+- **图片对象（1.11.0）**：菜单「文字与剪贴板 → 插入图片…」从相册 / 文件选一张图片（SAF `ACTION_OPEN_DOCUMENT`，无需存储权限）复制进 `filesDir/media/`，在当前视口中心作为 `TYPE_IMAGE` 对象插入（`t:3`，`pts = {中心x, 中心y, 宽}`，`text` 存 media 文件名，高按位图宽高比，初始宽 320、最高 420 世界单位）；插入后自动切选择工具并选中：拖动移动、四角手柄等比缩放（宽度同比）、顶部手柄 / 菜单「旋转」绕中心旋转（`rot` 弧度）、改选区内多对象一起缩放旋转、橡皮碰到即整张擦除（可撤销）、套索圈选（中心或四角任一点在圈内即命中）、复制粘贴（JSON 里保留 media 文件名）。画布、缩略图、PNG/JPG/WebP/PDF 导出按变换后的矩形绘制位图（位图缺失画占位框 + 对角叉）；SVG 导出以 base64 data URI 内嵌 `<image transform="translate(cx cy) rotate(deg)">`；整库 zip 备份自动打包 `media/*`，恢复时补齐缺失的媒体文件（已有同名不覆盖）。
+- **物理符号后处理（1.11.0，`PhysFix`，纯 Java 可 JVM 单测）**：识别结果在拼写纠正之后再过一遍物理 / 化学符号规范化，只在有明显上下文时改（不动孤立字母与普通英文）：单位幂 `m2→m²`、`cm3→cm³`、`s-1→s⁻¹`、`m s-2→m s⁻²`（单位表 m/cm/mm/km/s/ms/A/K/N/J/W/V/C/F/kg/g/L/mol）；10 的幂 `10-3→10⁻³`、`10^3→10³`、`10^-6→10⁻⁶`（指数只认 1–12，后面跟中文标题或两位以上数不动，避免把「10-20」「10-3 摩擦力」误改）；`25oC / 25 o C → 25°C`、`20°c→20°C`；欧姆 `5Q→5 Ω`、`5 kQ→5 kΩ`（`ohm` 写法同理）；微前缀 `10uF→10 μF`、`5us→5 μs`、`3um→3 μm`（必须紧跟数字且后接合法单位，不会改英文单词 us）；`3x4 → 3×4`；`+- / +/- → ±`；`~= → ≈`；`<= → ≤`、`>= → ≥`；`-> / => → →`；`△ → Δ`；`µ → μ`。每条改动记入 `fixes`（HUD「拼写纠正」行显示 `m2→m²` 这类记录），与拼写纠正共用同一列表。
+- **整本批量识别 + 库内全文搜索（1.11.0）**：手稿库筛选条新增「批量识别」：确认后后台线程逐份处理全部手稿（`BatchOcr`）—— 把每份的普通手写笔迹渲染成白底黑字位图、调本地 `HandwritingOcr`（与侧键识别同一套引擎、连笔档随每份手稿自己的 `cursiveOcr`），置信度 ≥ 0.65 的行删掉被覆盖手写并原位插入楷体文本对象（字号按笔宽折算；手稿开了「识别后保留手写」则改为重建隐形文字层）；写回时更新 `updatedAt` 并重画缩略图；toast 显示进度「批量识别 n / total · 标题」与结果「识别 n 份 · 写入 m 行文字 · 失败 k」。「搜索」：筛选条最左新增搜索 chip，弹输入框输入关键词（≤40 字）后按「标题 + 任意文本对象文字（含隐形文字层）+ 整段纯文字稿」忽略大小写过滤卡片（`NoteStore.textMatches`），筛选条 chip 变成「搜索：关键词 ✕」点按清除，标题行显示匹配份数；无结果时给出搜索范围提示。
+- **框选识别（1.11.0）**：选择模式下套索圈选若干手写 → 菜单「识别所选（框选）」只把选区外接框（外扩 8）内的普通笔迹渲染成墨迹位图做本地识别，置信度 ≥ 0.60 的行原位替换成楷体（开「识别后保留手写」则只加隐形文字层），整次算一步撤销；toast 提示「框选识别 · 识别中…」→「框选识别 · n 行 → 楷体 · 可撤销」。
+- **笔体验：无级粗细 · 最近颜色 · 铅笔纹理（1.11.0）**：① 3 档粗细下方新增「无级粗细」滑块（画笔 1.0–24.0、荧光笔 4.0–64.0，步长 0.2 世界单位整宽；值存在 `pen.w` / `hl.w`，笔迹级 `Stroke.w` 覆盖档位预设，`Ink.widthAt(type,size,w,p)` / `halfWidths` / `buildPath` / `svgPathData` / `bboxOf` / `touchCapsule` / 橡皮拆段全部支持；点 3 档预设即回到档位，滑块显示「自定义 x.x」）；② 色板下方新增「最近」一行（最多 8 个，`Recents` 存 SharedPreferences `sujian.ui / recent_colors`，每次给画笔 / 荧光笔选色自动置顶，点按直接用该色）；③ 画笔新增「铅笔纹理 · 开 / 关」（`tp & TP_PENCIL` 位，随 `pen.pencil` 保存）：先用 150 alpha 画淡笔身，再沿弧长每 1.35 单位按确定性伪随机（种子 = `Stroke.id`）撒颗粒（横向偏移 ±1.15 半宽、半径 0.16–0.5 半宽、alpha 46–164），纯代码无位图纹理，画布 / 缩略图 / PNG / PDF 一致，SVG 以 `fill-opacity="0.62"` 表达。
+- **测试入口**：以上 1.11.0 新增的手写识别后处理、批量识别、图片、无级粗细均在设备本地离线完成，依旧只有 `VIBRATE` 一个权限。
+
 ## 目录结构
 
 ```
@@ -63,7 +70,10 @@ android/
       Ink.java               笔迹模型、序列化、几何、渲染、缩略图、纯文字稿提取（plainText）
       ShapeSnap.java         图形规整：停笔时把直线/矩形/圆/椭圆/三角形拟合为规整点列（纯几何，无 Android 依赖）
       AbnormalStrokeFilter.java  异常笔画过滤：识别前剔除超限 / 离群笔画（误触长线、孤立杂点；纯几何，无 Android 依赖）
-      NoteStore.java         手稿库（list/read/write/delete/create/rename/缩略图/迁移）
+      NoteStore.java         手稿库（list/read/write/delete/create/rename/缩略图/迁移/置顶/回收站/文件夹/整库备份恢复/媒体文件/全文搜索）
+      PhysFix.java           物理符号后处理（m2→m²、10-3→10⁻³、25oC→25°C、5Q→5 Ω、10uF→10 μF、3x4→3×4 等，纯 Java 可 JVM 单测）
+      Recents.java           最近使用的颜色（SharedPreferences，最多 8 个）
+      BatchOcr.java          整库批量识别（逐份渲染墨迹位图 → 本地 HandwritingOcr → 替换或加隐形文字层）
       NoteView.java          SurfaceView + 渲染线程 + 相机 + 输入状态机 + 历史 + 保存 + HUD + 导出渲染
       MainActivity.java      窗口/刷新率、手稿库、编辑器外壳、整合菜单、对话框、导出、快捷键
       ColorPickerDialog.java 自定义取色对话框（RGB SeekBar + HEX 输入 + 5 色快选）
@@ -91,7 +101,7 @@ tools/
 
 ```bash
 bash android/build_apk.sh
-# 产物: android/build/sujian-1.10.0.apk
+# 产物: android/build/sujian-1.11.0.apk
 ```
 
 构建链为「零 Gradle」手工流水线，需要以下本地工具（均不入库）：

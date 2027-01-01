@@ -116,11 +116,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private TextView emptyTitleTv, emptyDescTv, emptyBtnTv;
     /** 当前文件夹筛选：null = 全部手稿；"" = 未分类；其它 = 文件夹 id。 */
     private String libFolder = null;
+    private String libQuery = null;
+    private boolean batchOcrRunning = false;
     private boolean libSelectMode = false;
     private final LinkedHashSet<String> libSel = new LinkedHashSet<>();
     private static final int REQ_IMPORT = 4201;
     private static final int REQ_BACKUP_EXPORT = 4202;
     private static final int REQ_BACKUP_IMPORT = 4203;
+    private static final int REQ_PICK_IMAGE = 4204;
     private static final String[] SORT_LABELS = {"最近更新", "按名称", "按笔迹数"};
 
     // 编辑器外壳
@@ -640,6 +643,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 if (mf.equals(libFolder)) list.add(m);
             }
         }
+        final String q = libQuery == null ? "" : libQuery.trim();
+        if (!q.isEmpty()) {
+            List<NoteStore.Meta> filtered = new ArrayList<>();
+            for (NoteStore.Meta m : list) {
+                if (store.textMatches(m.id, q)) filtered.add(m);
+            }
+            list = filtered;
+        }
         int sortMode = getSharedPreferences("sujian.ui", MODE_PRIVATE).getInt("lib_sort", 0);
         NoteStore.sortMetas(list, sortMode);
         if (libSelectMode) {
@@ -656,6 +667,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
         if (libCount != null) {
             if (libSelectMode) {
                 libCount.setText("已选 " + libSel.size() + " / " + list.size() + " 份 · 批量管理");
+            } else if (!q.isEmpty()) {
+                libCount.setText("搜索「" + q + "」· " + list.size() + " 份匹配 · 标题与文字内容");
             } else if (libFolder == null) {
                 libCount.setText(all.size() + " 份手稿" + (folders.isEmpty() ? "" : " · " + folders.size() + " 个文件夹") + " · 本地保存");
             } else {
@@ -674,7 +687,11 @@ public class MainActivity extends Activity implements NoteView.Listener {
         if (list.isEmpty()) {
             grid.setVisibility(View.GONE);
             emptyGuide.setVisibility(View.VISIBLE);
-            if (libFolder != null && !libFolder.isEmpty()) {
+            if (!q.isEmpty()) {
+                emptyTitleTv.setText("没有匹配「" + q + "」的手稿");
+                emptyDescTv.setText("搜索范围：标题 + 识别 / 插入的文字（含隐形文字层）。可以点上方「搜索：… ✕」清除，或先做一次批量识别。");
+                emptyBtnTv.setText("新建手稿");
+            } else if (libFolder != null && !libFolder.isEmpty()) {
                 String nm = folderName == null ? "文件夹" : folderName;
                 emptyTitleTv.setText("「" + nm + "」还是空的");
                 emptyDescTv.setText("在这里新建的手稿会放进这个文件夹，也可以把别处的手稿移过来。");
@@ -733,6 +750,26 @@ public class MainActivity extends Activity implements NoteView.Listener {
     private void rebuildLibFolderBar(List<NoteStore.Meta> all, List<NoteStore.Folder> folders) {
         if (libFolderBar == null) return;
         libFolderBar.removeAllViews();
+        final boolean hasQ = libQuery != null && !libQuery.trim().isEmpty();
+        libFolderBar.addView(folderChip(hasQ ? ("搜索：" + libQuery.trim() + " ✕") : "搜索", hasQ, new Runnable() {
+            @Override
+            public void run() {
+                if (libQuery != null && !libQuery.trim().isEmpty()) {
+                    libQuery = null;
+                    refreshLibrary();
+                    return;
+                }
+                showInputDialog("搜索手稿", "", 40, new StrCb() {
+                    @Override
+                    public void on(String txt) {
+                        String t = txt == null ? "" : txt.trim();
+                        libQuery = t.isEmpty() ? null : t;
+                        refreshLibrary();
+                        toast(libQuery == null ? "已清除搜索" : "搜索 · " + libQuery);
+                    }
+                });
+            }
+        }, null));
         final int nAll = all.size();
         int nRoot = 0;
         for (NoteStore.Meta m : all) {
@@ -792,6 +829,63 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 showTrashDialog();
             }
         }, null));
+        libFolderBar.addView(folderChip("批量识别", false, new Runnable() {
+            @Override
+            public void run() {
+                confirmBatchOcr();
+            }
+        }, null));
+    }
+
+    // ---------- 整库批量识别（1.11.0） ----------
+    private void confirmBatchOcr() {
+        if (store.list().isEmpty()) {
+            toast("还没有手稿");
+            return;
+        }
+        showConfirm("批量识别本库", "对手稿库里的全部手写做本地离线识别（不联网）：识别出的行替换成楷体文字，之后就能在库里按文字搜索。手稿多时需要一点时间，识别完自动刷新列表。"
+                + (batchOcrRunning ? "\n（当前已有一次批量识别在跑，请等它结束）" : ""), "开始识别", false, new Runnable() {
+            @Override
+            public void run() {
+                runBatchOcr();
+            }
+        });
+    }
+
+    private void runBatchOcr() {
+        if (batchOcrRunning) {
+            toast("批量识别正在进行…");
+            return;
+        }
+        batchOcrRunning = true;
+        toast("批量识别开始（本地离线）…");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final BatchOcr.Stats st = BatchOcr.run(MainActivity.this, store, d, BatchOcr.DEFAULT_THR, new BatchOcr.Progress() {
+                    @Override
+                    public void onProgress(final int done, final int total, final String title) {
+                        if (total <= 0 || done >= total) return;
+                        ui.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                toast("批量识别 " + (done + 1) + " / " + total + " · " + title);
+                            }
+                        });
+                    }
+                });
+                ui.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        batchOcrRunning = false;
+                        refreshLibrary();
+                        StringBuilder sb = new StringBuilder("批量识别完成 · 识别 " + st.converted + " / " + st.total + " 份 · 写入 " + st.lines + " 行文字");
+                        if (st.failed > 0) sb.append(" · 失败 " + st.failed);
+                        toast(sb.toString());
+                    }
+                });
+            }
+        }, "sujian-batch-ocr").start();
     }
 
     // ---------- 回收站 ----------
@@ -2413,12 +2507,15 @@ public class MainActivity extends Activity implements NoteView.Listener {
             });
             hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             toolPopupBox.addView(hsv);
+            LinearLayout recRow = recentColorsRow(penTool, true);
+            if (recRow != null) toolPopupBox.addView(recRow);
 
             toolPopupBox.addView(sectionLabel("粗细"));
             LinearLayout row2 = new LinearLayout(this);
             row2.setOrientation(LinearLayout.HORIZONTAL);
             row2.setGravity(Gravity.CENTER_VERTICAL);
-            final int curSize = penTool ? nv.getPenSize() : nv.getHlSize();
+            final boolean customW0 = penTool ? nv.isPenWidthCustom() : nv.isHlWidthCustom();
+            final int curSize = customW0 ? -1 : (penTool ? nv.getPenSize() : nv.getHlSize());
             float[] ws = penTool ? Ink.PEN_W : Ink.HL_W;
             for (int i = 0; i < 3; i++) {
                 final int si = i;
@@ -2445,6 +2542,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 row2.addView(b);
             }
             toolPopupBox.addView(row2);
+            toolPopupBox.addView(widthSliderRow(penTool));
 
             if (penTool) {
                 LinearLayout seg = segmented(new String[]{"笔锋 · 开", "笔锋 · 关"}, nv.isPenTaper() ? 0 : 1, new IntCb() {
@@ -2457,6 +2555,17 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 slp.topMargin = Ui.dpi(this, 10f);
                 toolPopupBox.addView(seg, slp);
+                LinearLayout pencilSeg = segmented(new String[]{"铅笔纹理 · 开", "铅笔纹理 · 关"}, nv.isPenPencil() ? 0 : 1, new IntCb() {
+                    @Override
+                    public void on(int idx) {
+                        nv.setPenPencil(idx == 0);
+                        toast(idx == 0 ? "铅笔纹理 · 开：颗粒质感，压感与笔锋照常" : "铅笔纹理 · 关");
+                        toolPopupChanged();
+                    }
+                });
+                LinearLayout.LayoutParams pnlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pnlp.topMargin = Ui.dpi(this, 6f);
+                toolPopupBox.addView(pencilSeg, pnlp);
             }
             TextView tip = text(penTool
                             ? "按住笔侧键书写 = 临时橡皮 · 悬空单击侧键 = 只识别刚写的字并转换，不按默认不转换"
@@ -3500,6 +3609,12 @@ public class MainActivity extends Activity implements NoteView.Listener {
             });
             hsv.addView(row, new HorizontalScrollView.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             menuBox.addView(hsv);
+            LinearLayout recRow = recentColorsRow(penTool, true);
+            if (recRow != null) {
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rlp.topMargin = Ui.dpi(this, 3f);
+                menuBox.addView(recRow, rlp);
+            }
         } else if (tool == TOOL_SELECT && nv.selectedCount() > 0) {
             final boolean hasPen = nv.selectionHasPen();
             final boolean hasHl = nv.selectionHasHl();
@@ -3513,7 +3628,8 @@ public class MainActivity extends Activity implements NoteView.Listener {
         // 4) 粗细 / 橡皮 / 选区操作
         if (tool == TOOL_PEN || tool == TOOL_HL) {
             final boolean pen = tool == TOOL_PEN;
-            final int curSize = pen ? nv.getPenSize() : nv.getHlSize();
+            final boolean customW1 = pen ? nv.isPenWidthCustom() : nv.isHlWidthCustom();
+            final int curSize = customW1 ? -1 : (pen ? nv.getPenSize() : nv.getHlSize());
             menuBox.addView(sectionLabel("粗细"));
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -3544,6 +3660,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 row.addView(b);
             }
             menuBox.addView(row);
+            menuBox.addView(widthSliderRow(pen));
             if (pen) {
                 LinearLayout seg = segmented(new String[]{"笔锋 · 开", "笔锋 · 关"}, nv.isPenTaper() ? 0 : 1, new IntCb() {
                     @Override
@@ -3555,6 +3672,17 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 slp.topMargin = Ui.dpi(this, 10f);
                 menuBox.addView(seg, slp);
+                LinearLayout pencilSeg = segmented(new String[]{"铅笔纹理 · 开", "铅笔纹理 · 关"}, nv.isPenPencil() ? 0 : 1, new IntCb() {
+                    @Override
+                    public void on(int idx) {
+                        nv.setPenPencil(idx == 0);
+                        toast(idx == 0 ? "铅笔纹理 · 开：颗粒质感，压感与笔锋照常" : "铅笔纹理 · 关");
+                        rebuildMenu();
+                    }
+                });
+                LinearLayout.LayoutParams pnlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pnlp.topMargin = Ui.dpi(this, 6f);
+                menuBox.addView(pencilSeg, pnlp);
                 LinearLayout snapSeg = segmented(new String[]{"图形规整 · 开", "图形规整 · 关"}, nv.isShapeSnap() ? 0 : 1, new IntCb() {
                     @Override
                     public void on(int idx) {
@@ -3663,6 +3791,14 @@ public class MainActivity extends Activity implements NoteView.Listener {
                 dplp.leftMargin = Ui.dpi(this, 6f);
                 row.addView(dl, dplp);
                 menuBox.addView(row);
+                menuBox.addView(itemRow(R.drawable.ic_ocr, "识别所选（框选）", "只识别套索圈选范围内的手写 → 楷体 · 可撤销", new Runnable() {
+                    @Override
+                    public void run() {
+                        if (nv == null) return;
+                        closeMenu(true);
+                        nv.ocrSelection();
+                    }
+                }));
             } else {
                 TextView info = text("用笔画闭合圈并停住约半秒，或用笔尖套索圈选笔迹", 11.5f, Ui.TEXT_SUB);
                 info.setLineSpacing(Ui.dp(this, 2f), 1f);
@@ -3789,6 +3925,13 @@ public class MainActivity extends Activity implements NoteView.Listener {
                         if (nv != null && txt != null && !txt.trim().isEmpty()) nv.insertText(txt);
                     }
                 });
+            }
+        }));
+        menuBox.addView(itemRow(R.drawable.ic_plus, "插入图片…", "从相册 / 文件选一张图片插入当前手稿 · 可拖动 / 缩放 / 旋转 / 橡皮擦除 · 随整库备份打包", new Runnable() {
+            @Override
+            public void run() {
+                closeMenu(true);
+                pickImage();
             }
         }));
         menuBox.addView(itemRow(R.drawable.ic_copy, "复制所选笔迹", nv.selectedCount() > 0 ? "已选 " + nv.selectedCount() + " 笔 · 复制后可到其他手稿粘贴" : "先用套索选中笔迹", new Runnable() {
@@ -3931,10 +4074,93 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }));
 
         // 8) 落款
-        TextView ft = text("素笺 1.10.0 · 本地保存 · 不联网 · 纸张模板 / 文字工具 / 选区旋转 / 复制粘贴 / 置顶排序 / 回收站 / 整库备份 / 文字层", 10f, 0xFF7D776C);
+        TextView ft = text("素笺 1.11.0 · 本地保存 · 不联网 · 图片对象 / 物理符号 / 批量识别 / 全文搜索 / 无级粗细 / 最近颜色 / 铅笔纹理 / 纸张模板 / 文字工具 / 选区旋转 / 回收站 / 整库备份", 10f, 0xFF7D776C);
         ft.setGravity(Gravity.CENTER);
         ft.setPadding(0, Ui.dpi(this, 16f), 0, Ui.dpi(this, 6f));
         menuBox.addView(ft);
+    }
+
+    /** 最近使用的颜色一行（最多 8 个）：没有记录时返回 null。点按即用该色（记为自定义色）。 */
+    private LinearLayout recentColorsRow(final boolean penTool, boolean markCurrent) {
+        List<String> rec = Recents.list(this);
+        if (rec.isEmpty() || nv == null) return null;
+        String cur = penTool ? nv.getPenColor() : nv.getHlColor();
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, Ui.dpi(this, 2f), 0, Ui.dpi(this, 2f));
+        TextView lb = text("最近", 10f, 0xFF9A958A);
+        lb.setPadding(0, 0, Ui.dpi(this, 4f), 0);
+        row.addView(lb);
+        for (final String hex : rec) {
+            row.addView(swatch(hex, markCurrent && hex.equalsIgnoreCase(cur), 19f, new Runnable() {
+                @Override
+                public void run() {
+                    if (penTool) nv.setPenColor(hex, true);
+                    else nv.setHlColor(hex, true);
+                    toolPopupChanged();
+                }
+            }));
+        }
+        return row;
+    }
+
+    /** 无级粗细滑杆：画笔 1.0–24.0 / 荧光笔 4.0–64.0（步长 0.2 世界单位，整宽）；与 3 档预设并存，点预设即回到档位。 */
+    private LinearLayout widthSliderRow(final boolean penTool) {
+        final float lo = penTool ? 1.0f : 4.0f, hi = penTool ? 24.0f : 64.0f;
+        final float cur = nv == null ? (penTool ? Ink.PEN_W[1] : Ink.HL_W[1]) : (penTool ? nv.getPenWidth() : nv.getHlWidth());
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(Ui.dpi(this, 2f), Ui.dpi(this, 1f), Ui.dpi(this, 2f), Ui.dpi(this, 2f));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = Ui.dpi(this, 7f);
+        col.setLayoutParams(clp);
+
+        LinearLayout hr = new LinearLayout(this);
+        hr.setOrientation(LinearLayout.HORIZONTAL);
+        hr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = text("无级粗细", 11.5f, Ui.TEXT_MAIN);
+        t.setTypeface(Ui.medium());
+        t.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hr.addView(t);
+        final boolean custom0 = nv != null && (penTool ? nv.isPenWidthCustom() : nv.isHlWidthCustom());
+        final TextView val = text((custom0 ? "自定义 " : "") + String.format(Locale.US, "%.1f", cur), 11.5f, Ui.ACCENT);
+        val.setTypeface(Ui.medium());
+        hr.addView(val);
+        col.addView(hr);
+
+        final SeekBar sb = new SeekBar(this);
+        sb.setMax(Math.round((hi - lo) / 0.2f));
+        sb.setProgress(Math.max(0, Math.round((cur - lo) / 0.2f)));
+        sb.setProgressTintList(Ui.tint(Ui.ACCENT));
+        sb.setThumbTintList(Ui.tint(0xFFF6F1E6));
+        sb.setProgressBackgroundTintList(Ui.tint(0x33FFFFFF));
+        col.addView(sb, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                float w = lo + progress * 0.2f;
+                if (w > hi) w = hi;
+                val.setText(String.format(Locale.US, "%.1f", w));
+                if (fromUser && nv != null) {
+                    if (penTool) nv.setPenWidth(w);
+                    else nv.setHlWidth(w);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                if (nv == null) return;
+                float w = penTool ? nv.getPenWidth() : nv.getHlWidth();
+                toast((penTool ? "画笔粗细 " : "荧光笔粗细 ") + String.format(Locale.US, "%.1f", w));
+            }
+        });
+        return col;
     }
 
     /** 笔侧键识别转换「低置信不转换」阈值条：拖动调节 0.50–0.95（步长 0.05），默认 0.75。 */
@@ -5062,6 +5288,18 @@ public class MainActivity extends Activity implements NoteView.Listener {
         }
     }
 
+    private void pickImage() {
+        Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        it.addCategory(Intent.CATEGORY_OPENABLE);
+        it.setType("image/*");
+        it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(it, REQ_PICK_IMAGE);
+        } catch (Throwable t) {
+            toast("无法打开图片选择器");
+        }
+    }
+
     private void pickImportFiles() {
         Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         it.addCategory(Intent.CATEGORY_OPENABLE);
@@ -5105,6 +5343,34 @@ public class MainActivity extends Activity implements NoteView.Listener {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_IMAGE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            String mime = null;
+            try {
+                mime = getContentResolver().getType(uri);
+            } catch (Throwable ignored) {
+            }
+            final String fm = mime;
+            toast("正在导入图片…");
+            new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    final String name = store.importImageUri(MainActivity.this, uri, fm);
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (name == null) {
+                                toast("图片导入失败：无法读取所选图片");
+                                return;
+                            }
+                            if (nv != null && inEditor) nv.insertImage(name);
+                            else toast("已导入图片");
+                        }
+                    });
+                }
+            }, "sujian-image-import").start();
+            return;
+        }
         if (requestCode == REQ_BACKUP_EXPORT && resultCode == RESULT_OK && data != null && data.getData() != null) {
             final Uri uri = data.getData();
             toast("正在打包手稿库备份…");
@@ -5168,6 +5434,7 @@ public class MainActivity extends Activity implements NoteView.Listener {
                             } else {
                                 StringBuilder sb = new StringBuilder("已恢复 " + st.notes + " 份手稿");
                                 if (st.folders > 0) sb.append(" · 补建 " + st.folders + " 个文件夹");
+                                if (st.media > 0) sb.append(" · 恢复图片 " + st.media + " 张");
                                 if (st.skipped > 0) sb.append(" · 跳过 " + st.skipped + " 份较旧或相同");
                                 if (st.failed > 0) sb.append(" · 失败 " + st.failed);
                                 toast(sb.toString());

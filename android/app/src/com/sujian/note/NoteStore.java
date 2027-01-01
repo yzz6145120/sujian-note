@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.net.Uri;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -23,7 +24,10 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -35,7 +39,7 @@ import java.util.zip.ZipOutputStream;
 /**
  * NoteStore —— 本地手稿库：filesDir/notes/&lt;id&gt;.json，原子写入（tmp → fsync → rename）。
  */
-public final class NoteStore {
+public final class NoteStore implements Ink.MediaLoader {
     public static final int VERSION = 2;
     public static final int THUMB_W = 480;
     public static final int THUMB_H = 278;
@@ -60,7 +64,22 @@ public final class NoteStore {
     private final File dir;
     private final File trashDir;
     private final File foldersFile;
+    private final File mediaDir;
+    private final LinkedHashMap<String, Bitmap> mediaCache = new LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Bitmap> eldest) {
+            return size() > 14;
+        }
+    };
     private int seq = 0;
+
+    /** 无级粗细规范化：<= 0.05 视为未设置（用档位预设），否则夹到 [lo, hi]。 */
+    public static float clampWidth(float w, float lo, float hi) {
+        if (!(w > 0.05f)) return 0f;
+        if (w < lo) w = lo;
+        if (w > hi) w = hi;
+        return w;
+    }
 
     public static final class Meta {
         public String id = "";
@@ -96,10 +115,16 @@ public final class NoteStore {
         public String penCustom = null;
         public int penSize = 1;
         public boolean penTaper = true;
+        /** 画笔无级粗细（基准整宽，世界单位）；<= 0 用 size 档位预设（1.11.0）。 */
+        public float penWidth = 0f;
+        /** 铅笔 / 颗粒纹理笔（1.11.0）。 */
+        public boolean penPencil = false;
 
         public String hlColor = Ink.HL_COLORS[0];
         public String hlCustom = null;
         public int hlSize = 0;
+        /** 荧光笔无级粗细；<= 0 用 size 档位预设（1.11.0）。 */
+        public float hlWidth = 0f;
 
         public boolean eraserWhole = false;
         public int eraserSize = 0;
@@ -133,7 +158,10 @@ public final class NoteStore {
         trashDir = new File(ctx.getFilesDir(), "trash");
         if (!trashDir.exists()) trashDir.mkdirs();
         foldersFile = new File(ctx.getFilesDir(), "folders.json");
+        mediaDir = new File(ctx.getFilesDir(), "media");
+        if (!mediaDir.exists()) mediaDir.mkdirs();
         Ink.initTextFont(ctx); // 缩略图里的文本对象需要手写楷体
+        Ink.setMediaLoader(this); // 图片对象（TYPE_IMAGE）的位图 / 字节读取
     }
 
     // ---------- 基础 ----------
@@ -338,12 +366,15 @@ public final class NoteStore {
         pen.put("custom", d.penCustom == null ? JSONObject.NULL : d.penCustom);
         pen.put("size", Ink.clampSize(d.penSize));
         pen.put("taper", d.penTaper);
+        if (d.penPencil) pen.put("pencil", true);
+        if (d.penWidth > 0.05f) pen.put("w", Math.round(d.penWidth * 100f) / 100.0);
         o.put("pen", pen);
 
         JSONObject hl = new JSONObject();
         hl.put("color", d.hlColor == null ? Ink.HL_COLORS[0] : d.hlColor);
         hl.put("custom", d.hlCustom == null ? JSONObject.NULL : d.hlCustom);
         hl.put("size", Ink.clampSize(d.hlSize));
+        if (d.hlWidth > 0.05f) hl.put("w", Math.round(d.hlWidth * 100f) / 100.0);
         o.put("hl", hl);
 
         JSONObject er = new JSONObject();
@@ -390,6 +421,8 @@ public final class NoteStore {
             d.penCustom = (c == null || c.isEmpty()) ? null : c;
             d.penSize = Ink.clampSize(pen.optInt("size", 1));
             d.penTaper = pen.optBoolean("taper", true);
+            d.penPencil = pen.optBoolean("pencil", false);
+            d.penWidth = clampWidth((float) pen.optDouble("w", 0), 1f, 24f);
         }
         JSONObject hl = o.optJSONObject("hl");
         if (hl != null) {
@@ -397,6 +430,7 @@ public final class NoteStore {
             String c = hl.isNull("custom") ? null : hl.optString("custom", null);
             d.hlCustom = (c == null || c.isEmpty()) ? null : c;
             d.hlSize = Ink.clampSize(hl.optInt("size", 0));
+            d.hlWidth = clampWidth((float) hl.optDouble("w", 0), 4f, 64f);
         }
         JSONObject er = o.optJSONObject("eraser");
         if (er != null) {
@@ -973,6 +1007,7 @@ public final class NoteStore {
         public int skipped;
         public int failed;
         public int folders;
+        public int media;
     }
 
     private static void putZip(ZipOutputStream zos, String name, byte[] data) throws Exception {
@@ -1028,6 +1063,28 @@ public final class NoteStore {
             } catch (Exception ignored) {
             }
         }
+        // 图片对象引用的媒体文件（1.11.0）：media/<文件名>
+        File[] mfs = mediaDir.listFiles();
+        if (mfs != null) {
+            for (File f : mfs) {
+                if (!f.isFile() || f.length() <= 0 || !safeMediaName(f.getName())) continue;
+                try {
+                    FileInputStream in = new FileInputStream(f);
+                    try {
+                        ZipEntry e = new ZipEntry("media/" + f.getName());
+                        e.setTime(0L);
+                        zos.putNextEntry(e);
+                        byte[] buf = new byte[16384];
+                        int r;
+                        while ((r = in.read(buf)) > 0) zos.write(buf, 0, r);
+                        zos.closeEntry();
+                    } finally {
+                        in.close();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
         zos.finish();
         zos.flush();
         return count;
@@ -1069,6 +1126,9 @@ public final class NoteStore {
                         if (s != null) restoreOneNote(base, s, st);
                         else st.failed++;
                     }
+                } else if (name.startsWith("media/")) {
+                    String base = name.substring("media/".length());
+                    if (safeMediaName(base)) restoreMedia(base, zis, st);
                 }
                 zis.closeEntry();
             }
@@ -1152,6 +1212,174 @@ public final class NoteStore {
         } catch (Exception ex) {
             st.failed++;
         }
+    }
+
+    // ---------- 媒体文件（图片对象，filesDir/media） ----------
+    private static boolean safeMediaName(String n) {
+        if (n == null || n.isEmpty() || n.length() > 80) return false;
+        int dot = n.lastIndexOf('.');
+        if (dot <= 0 || dot == n.length() - 1) return false;
+        for (int i = 0; i < n.length(); i++) {
+            char c = n.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                    || c == '_' || c == '-' || c == '.';
+            if (!ok) return false;
+        }
+        return !n.contains("..");
+    }
+
+    private File mediaFile(String name) {
+        if (!safeMediaName(name)) return null;
+        return new File(mediaDir, name);
+    }
+
+    /** 把一张图片存进 media 目录，返回文件名（形如 img_<时间>_<随机>.<ext>）；流由调用方关闭。 */
+    public String saveMedia(InputStream in, String ext) throws Exception {
+        String e = ext == null ? "png" : ext.toLowerCase(Locale.US).replaceAll("[^a-z0-9]", "");
+        if (!(e.equals("png") || e.equals("jpg") || e.equals("jpeg") || e.equals("webp") || e.equals("gif"))) e = "png";
+        String name = "img_" + Long.toString(System.currentTimeMillis(), 36) + "_"
+                + Integer.toString((int) (Math.random() * 1679616), 36) + "." + e;
+        File tmp = new File(mediaDir, name + ".tmp");
+        File dst = new File(mediaDir, name);
+        FileOutputStream fos = new FileOutputStream(tmp);
+        try {
+            byte[] buf = new byte[16384];
+            int r;
+            long total = 0;
+            while ((r = in.read(buf)) > 0) {
+                total += r;
+                if (total > 48L * 1024 * 1024) throw new Exception("图片过大");
+                fos.write(buf, 0, r);
+            }
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Exception ignored) {
+            }
+        } finally {
+            fos.close();
+        }
+        if (dst.exists()) dst.delete();
+        if (!tmp.renameTo(dst)) {
+            copyFile(tmp, dst);
+            tmp.delete();
+        }
+        return name;
+    }
+
+    /** 从 SAF Uri 导入一张图片到 media 目录；失败返回 null。 */
+    public String importImageUri(Context ctx, Uri uri, String mime) {
+        InputStream in = null;
+        try {
+            String ext = "png";
+            if (mime != null) {
+                String m = mime.toLowerCase(Locale.US);
+                if (m.contains("jpeg") || m.contains("jpg")) ext = "jpg";
+                else if (m.contains("webp")) ext = "webp";
+                else if (m.contains("gif")) ext = "gif";
+            }
+            in = ctx.getContentResolver().openInputStream(uri);
+            if (in == null) return null;
+            return saveMedia(in, ext);
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    @Override
+    public synchronized Bitmap bitmap(String name) {
+        if (!safeMediaName(name)) return null;
+        Bitmap b = mediaCache.get(name);
+        if (b != null && !b.isRecycled()) return b;
+        File f = new File(mediaDir, name);
+        if (!f.exists() || f.length() <= 0) return null;
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+            Bitmap d = BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            if (d != null) mediaCache.put(name, d);
+            return d;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    @Override
+    public byte[] bytes(String name) {
+        File f = mediaFile(name);
+        if (f == null || !f.exists() || f.length() <= 0 || f.length() > 48L * 1024 * 1024) return null;
+        try {
+            FileInputStream in = new FileInputStream(f);
+            try {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream((int) f.length());
+                byte[] buf = new byte[16384];
+                int r;
+                while ((r = in.read(buf)) > 0) bos.write(buf, 0, r);
+                return bos.toByteArray();
+            } finally {
+                in.close();
+            }
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private void restoreMedia(String name, InputStream in, RestoreStats st) {
+        try {
+            File dst = new File(mediaDir, name);
+            if (dst.exists() && dst.length() > 0) return; // 已有同名媒体不覆盖
+            File tmp = new File(mediaDir, name + ".tmp");
+            FileOutputStream fos = new FileOutputStream(tmp);
+            try {
+                byte[] buf = new byte[16384];
+                int r;
+                long total = 0;
+                while ((r = in.read(buf)) > 0) {
+                    total += r;
+                    if (total > 48L * 1024 * 1024) break;
+                    fos.write(buf, 0, r);
+                }
+            } finally {
+                fos.close();
+            }
+            if (tmp.length() > 0) {
+                if (!tmp.renameTo(dst)) {
+                    copyFile(tmp, dst);
+                    tmp.delete();
+                }
+                st.media++;
+            } else {
+                tmp.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------- 全文搜索 ----------
+    /** 手稿是否匹配关键词（标题 / 任意文本对象（含隐形文字层）/ 整段文字稿，忽略大小写）。 */
+    public boolean textMatches(String id, String q) {
+        if (q == null) return true;
+        String k = q.trim().toLowerCase(Locale.US);
+        if (k.isEmpty()) return true;
+        NoteData d = read(id);
+        if (d == null) return false;
+        if (d.title != null && d.title.toLowerCase(Locale.US).contains(k)) return true;
+        if (d.strokes != null) {
+            for (Ink.Stroke s : d.strokes) {
+                if (s != null && s.type == Ink.TYPE_TEXT && s.text != null
+                        && s.text.toLowerCase(Locale.US).contains(k)) return true;
+            }
+            String pt = Ink.plainText(d.strokes);
+            if (pt != null && pt.toLowerCase(Locale.US).contains(k)) return true;
+        }
+        return false;
     }
 
     // ---------- 旧版存档迁移 ----------

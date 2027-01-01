@@ -7,8 +7,10 @@ import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.util.Base64;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -55,11 +57,15 @@ public final class Ink {
     public static final int TAPER_START = 2;
     public static final int TAPER_END = 4;
     public static final int TAPER_FULL = 7;
+    /** tp 位：铅笔 / 颗粒纹理笔（1.11.0）。 */
+    public static final int TP_PENCIL = 8;
 
     public static final int TYPE_PEN = 0;
     public static final int TYPE_HL = 1;
     /** 文本对象（识别替换后生成）：pts = {x, y, 字号}，x/y 是 drawText 的基线锚点，text 存文字内容。 */
     public static final int TYPE_TEXT = 2;
+    /** 图片对象（1.11.0）：pts = {中心x, 中心y, 宽}，text 存 media 文件名，rot 绕中心旋转，高按位图宽高比。 */
+    public static final int TYPE_IMAGE = 3;
     /** 识别替换用的手写楷体（霞鹜文楷 Lite，SIL OFL 1.1）。 */
     public static final String TEXT_FONT_ASSET = "fonts/LXGWWenKaiLite-Regular.ttf";
 
@@ -146,6 +152,8 @@ public final class Ink {
         public float rot;
         /** 文字层：true = 仅用于检索 / 纯文字稿导出，不绘制、不参与导出包围盒（识别保留手写模式用）。 */
         public boolean hidden;
+        /** 基准整宽覆盖（世界单位，1.11.0 无级粗细）；<= 0 表示沿用 size 档位预设（PEN_W / HL_W）。 */
+        public float w;
 
         // 渲染缓存（世界坐标路径；修改笔迹后需 invalidate）
         public transient Path path;
@@ -181,6 +189,7 @@ public final class Ink {
             c.text = text;
             c.rot = rot;
             c.hidden = hidden;
+            c.w = w;
             if (pts != null) {
                 c.pts = new float[Math.max(3, n * 3)];
                 System.arraycopy(pts, 0, c.pts, 0, Math.min(pts.length, n * 3));
@@ -194,6 +203,190 @@ public final class Ink {
     public static void invalidate(Stroke s) {
         s.path = null;
         s.pathValid = false;
+    }
+
+    // ---------- 媒体（图片对象引用的本地文件，存在 filesDir/media/） ----------
+    /** 媒体读取钩子：由 NoteStore 实现（按文件名取位图 / 原始字节）。 */
+    public interface MediaLoader {
+        Bitmap bitmap(String name);
+        byte[] bytes(String name);
+    }
+
+    private static volatile MediaLoader mediaLoader;
+
+    public static void setMediaLoader(MediaLoader l) {
+        mediaLoader = l;
+    }
+
+    public static Bitmap mediaBitmap(String name) {
+        MediaLoader l = mediaLoader;
+        if (l == null || name == null || name.isEmpty()) return null;
+        try {
+            return l.bitmap(name);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public static byte[] mediaBytes(String name) {
+        MediaLoader l = mediaLoader;
+        if (l == null || name == null || name.isEmpty()) return null;
+        try {
+            return l.bytes(name);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Paint imagePaint;
+
+    private static Paint imagePaint() {
+        if (imagePaint == null) imagePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        return imagePaint;
+    }
+
+    /** 图片对象宽度（世界单位）：pts[2]，缺省 240。 */
+    public static float imageWidth(Stroke s) {
+        if (s == null || s.pts == null || s.pts.length < 3 || !(s.pts[2] > 1f)) return 240f;
+        return s.pts[2];
+    }
+
+    /** 图片对象高度：按位图宽高比，位图缺失时按 4:3 占位。 */
+    public static float imageHeight(Stroke s) {
+        float w = imageWidth(s);
+        Bitmap b = s == null ? null : mediaBitmap(s.text);
+        if (b != null && b.getWidth() > 0) return w * b.getHeight() / b.getWidth();
+        return w * 0.75f;
+    }
+
+    /** 图片对象的轴对齐包围盒（已含旋转）[l, t, r, b]。 */
+    public static void imageBox(Stroke s, float[] out) {
+        if (s == null || s.pts == null || s.pts.length < 3) {
+            out[0] = out[1] = out[2] = out[3] = 0f;
+            return;
+        }
+        float cx = s.pts[0], cy = s.pts[1], hw = imageWidth(s) * 0.5f, hh = imageHeight(s) * 0.5f;
+        if (s.rot == 0f) {
+            out[0] = cx - hw;
+            out[1] = cy - hh;
+            out[2] = cx + hw;
+            out[3] = cy + hh;
+            return;
+        }
+        float cos = (float) Math.cos(s.rot), sin = (float) Math.sin(s.rot);
+        float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE, maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
+        for (int i = 0; i < 4; i++) {
+            float dx = (i == 0 || i == 3) ? -hw : hw;
+            float dy = i < 2 ? -hh : hh;
+            float nx = cx + dx * cos - dy * sin;
+            float ny = cy + dx * sin + dy * cos;
+            if (nx < minx) minx = nx;
+            if (nx > maxx) maxx = nx;
+            if (ny < miny) miny = ny;
+            if (ny > maxy) maxy = ny;
+        }
+        out[0] = minx;
+        out[1] = miny;
+        out[2] = maxx;
+        out[3] = maxy;
+    }
+
+    /** 点是否落在图片矩形内（已考虑旋转，外扩 pad）。 */
+    public static boolean imageHit(Stroke s, float x, float y, float pad) {
+        if (s == null || s.pts == null || s.pts.length < 3) return false;
+        float cx = s.pts[0], cy = s.pts[1];
+        float hw = imageWidth(s) * 0.5f + pad, hh = imageHeight(s) * 0.5f + pad;
+        float dx = x - cx, dy = y - cy;
+        if (s.rot != 0f) {
+            float cos = (float) Math.cos(-s.rot), sin = (float) Math.sin(-s.rot);
+            float rx = dx * cos - dy * sin, ry = dx * sin + dy * cos;
+            dx = rx;
+            dy = ry;
+        }
+        return dx >= -hw && dx <= hw && dy >= -hh && dy <= hh;
+    }
+
+    private static void drawImage(Canvas c, Stroke s) {
+        if (s.pts == null || s.pts.length < 3) return;
+        float w = imageWidth(s), h = imageHeight(s);
+        Bitmap b = mediaBitmap(s.text);
+        c.save();
+        c.translate(s.pts[0], s.pts[1]);
+        if (s.rot != 0f) c.rotate((float) Math.toDegrees(s.rot));
+        RectF dst = new RectF(-w * 0.5f, -h * 0.5f, w * 0.5f, h * 0.5f);
+        if (b != null) {
+            c.drawBitmap(b, null, dst, imagePaint());
+        } else {
+            // 位图缺失（未随备份带入 / 文件损坏）：画占位框 + 对角叉，仍可移动缩放删除
+            Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
+            pp.setStyle(Paint.Style.STROKE);
+            pp.setStrokeWidth(Math.max(1f, w * 0.012f));
+            pp.setColor(0x885a5448);
+            c.drawRect(dst, pp);
+            c.drawLine(dst.left, dst.top, dst.right, dst.bottom, pp);
+            c.drawLine(dst.left, dst.bottom, dst.right, dst.top, pp);
+        }
+        c.restore();
+    }
+
+    // ---------- 铅笔 / 颗粒纹理笔（tp & TP_PENCIL） ----------
+    /**
+     * 铅笔纹理：先以较淡的半透明底画出笔身，再用确定性伪随机沿笔迹撒细颗粒（横向偏移 + 深浅变化），
+     * 不需要位图纹理，缩放不糊、导出（PNG / PDF / 缩略图）与画布一致。
+     */
+    private static void drawPencil(Canvas c, Stroke s, Paint paint) {
+        Path p = pathOf(s);
+        // 独立 Paint：画布线程 / 导出线程可能同时绘制，不共用静态实例
+        Paint pp = new Paint(Paint.ANTI_ALIAS_FLAG);
+        pp.setStyle(Paint.Style.FILL);
+        pp.setColor(paint.getColor());
+        pp.setAlpha(150);
+        if (s.n == 1) {
+            c.drawCircle(s.capX0, s.capY0, s.capR0, pp);
+        } else {
+            c.drawPath(p, pp);
+            c.drawCircle(s.capX0, s.capY0, s.capR0, pp);
+            c.drawCircle(s.capX1, s.capY1, s.capR1, pp);
+        }
+        // 弧长采样撒颗粒
+        int n = s.n;
+        if (n < 2) return;
+        float total = 0f;
+        for (int i = 1; i < n; i++) {
+            total += dist(s.x(i - 1), s.y(i - 1), s.x(i), s.y(i));
+        }
+        if (total < 0.5f) return;
+        int cnt = (int) (total / 1.35f) + 2;
+        if (cnt > 1400) cnt = 1400;
+        int seg = 0;
+        float acc = 0f;
+        long seed = s.id * 0x9E3779B97F4A7C15L ^ 0x5DEECE66DL;
+        for (int k = 0; k < cnt; k++) {
+            float d = total * (k + 0.5f) / cnt;
+            while (seg < n - 2 && acc + dist(s.x(seg), s.y(seg), s.x(seg + 1), s.y(seg + 1)) < d) {
+                acc += dist(s.x(seg), s.y(seg), s.x(seg + 1), s.y(seg + 1));
+                seg++;
+            }
+            float x0 = s.x(seg), y0 = s.y(seg), x1 = s.x(seg + 1), y1 = s.y(seg + 1);
+            float segLen = dist(x0, y0, x1, y1);
+            float t = segLen > 1e-5f ? (d - acc) / segLen : 0f;
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            float px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+            float nx = segLen > 1e-5f ? -(y1 - y0) / segLen : 0f;
+            float ny = segLen > 1e-5f ? (x1 - x0) / segLen : 1f;
+            float hw = widthAt(s, s.p(seg) + (s.p(seg + 1) - s.p(seg)) * t) * 0.5f;
+            long h = seed ^ ((long) k + 1L) * 0xBF58476D1CE4E5B9L;
+            h ^= (h >>> 27);
+            h *= 0x94D049BB133111EBL;
+            h ^= (h >>> 31);
+            float u = ((h & 0xFFFF) / 65535f) * 2f - 1f;
+            float v = (((h >>> 16) & 0xFFFF) / 65535f);
+            float off = u * hw * 1.15f;
+            float rad = Math.max(0.25f, hw * (0.16f + 0.34f * v));
+            pp.setAlpha((int) (46 + v * 118f));
+            c.drawCircle(px + nx * off, py + ny * off, rad, pp);
+        }
     }
 
     // ---------- 手写楷体文本（TYPE_TEXT） ----------
@@ -615,9 +808,19 @@ public final class Ink {
     // ---------- 宽度公式 ----------
     /** 当前点画笔半径/半宽计算用：返回整宽。 */
     public static float widthAt(int type, int size, float p) {
-        if (type == TYPE_HL) return HL_W[clampSize(size)];
-        float pp = clampP(p);
-        return PEN_W[clampSize(size)] * pressureGain(pp);
+        return widthAt(type, size, 0f, p);
+    }
+
+    /** 整宽（带无级粗细覆盖 ow：>0.5 时覆盖 size 档位预设）。 */
+    public static float widthAt(int type, int size, float ow, float p) {
+        if (type == TYPE_HL) return ow > 0.5f ? ow : HL_W[clampSize(size)];
+        float base = ow > 0.5f ? ow : PEN_W[clampSize(size)];
+        return base * pressureGain(clampP(p));
+    }
+
+    /** 按笔迹自身（含 s.w 无级粗细）求整宽。 */
+    public static float widthAt(Stroke s, float p) {
+        return widthAt(s.type, s.size, s.w, p);
     }
 
     /** 压感→宽度增益：p=0 约 0.22 倍、p=1 约 1.14 倍，中段线性放大压感差异。 */
@@ -639,12 +842,17 @@ public final class Ink {
      */
     /** 计算每个点的半宽（世界单位，含压感与收锋），写入 out（长度 >= n）。 */
     public static void halfWidths(float[] pts, int n, int type, int size, int tp, float[] out) {
+        halfWidths(pts, n, type, size, 0f, tp, out);
+    }
+
+    /** 计算每个点的半宽（世界单位，含压感与收锋）；ow > 0.5 时用无级粗细覆盖档位预设。 */
+    public static void halfWidths(float[] pts, int n, int type, int size, float ow, int tp, float[] out) {
         if (n <= 0 || pts == null || out == null) return;
         if (type == TYPE_HL) {
-            float hw = HL_W[clampSize(size)] * 0.5f;
+            float hw = (ow > 0.5f ? ow : HL_W[clampSize(size)]) * 0.5f;
             for (int i = 0; i < n; i++) out[i] = hw;
         } else {
-            float base = PEN_W[clampSize(size)];
+            float base = ow > 0.5f ? ow : PEN_W[clampSize(size)];
             for (int i = 0; i < n; i++) {
                 out[i] = base * pressureGain(pts[i * 3 + 2]) * 0.5f;
             }
@@ -703,8 +911,12 @@ public final class Ink {
      * caps（长度 6）写入首尾端帽的 {x0,y0,r0,x1,y1,r1}，半径取原始首尾点半宽。
      */
     private static float[][] ribbon(float[] pts, int n, int type, int size, int tp, float[] caps) {
+        return ribbon(pts, n, type, size, 0f, tp, caps);
+    }
+
+    private static float[][] ribbon(float[] pts, int n, int type, int size, float ow, int tp, float[] caps) {
         float[] w = new float[n];
-        halfWidths(pts, n, type, size, tp, w);
+        halfWidths(pts, n, type, size, ow, tp, w);
         if (caps != null) {
             caps[0] = pts[0];
             caps[1] = pts[1];
@@ -769,6 +981,10 @@ public final class Ink {
     }
 
     public static void buildPath(Path out, float[] pts, int n, int type, int size, int tp, float[] caps) {
+        buildPath(out, pts, n, type, size, 0f, tp, caps);
+    }
+
+    public static void buildPath(Path out, float[] pts, int n, int type, int size, float ow, int tp, float[] caps) {
         out.rewind();
         if (n <= 0 || pts == null) {
             if (caps != null) {
@@ -776,7 +992,7 @@ public final class Ink {
             }
             return;
         }
-        float[][] d = ribbon(pts, n, type, size, tp, caps);
+        float[][] d = ribbon(pts, n, type, size, ow, tp, caps);
         if (n == 1) return;
         float[] xs = d[0];
         float[] ys = d[1];
@@ -817,7 +1033,7 @@ public final class Ink {
         if (s.pathValid && s.path != null) return s.path;
         Path p = new Path();
         float[] caps = new float[6];
-        buildPath(p, s.pts, s.n, s.type, s.size, s.tp, caps);
+        buildPath(p, s.pts, s.n, s.type, s.size, s.w, s.tp, caps);
         s.path = p;
         s.capX0 = caps[0];
         s.capY0 = caps[1];
@@ -832,6 +1048,11 @@ public final class Ink {
     /** 在已设定好坐标变换的画布上绘制一笔（paint 需为 FILL 且颜色已设）。 */
     public static void drawStroke(Canvas c, Stroke s, Paint paint) {
         paint.setStyle(Paint.Style.FILL);
+        if (s.type == TYPE_IMAGE) {
+            if (s.hidden) return;
+            drawImage(c, s);
+            return;
+        }
         if (s.type == TYPE_TEXT) {
             if (s.hidden || s.text == null || s.text.isEmpty() || s.pts == null || s.n < 1 || s.pts.length < 3) return;
             paint.setTypeface(textTypeface != null ? textTypeface : Typeface.SERIF);
@@ -848,6 +1069,10 @@ public final class Ink {
             return;
         }
         if (s.n <= 0) return;
+        if (s.type == TYPE_PEN && (s.tp & TP_PENCIL) != 0) {
+            drawPencil(c, s, paint);
+            return;
+        }
         Path p = pathOf(s);
         if (s.n == 1) {
             c.drawCircle(s.capX0, s.capY0, s.capR0, paint);
@@ -890,8 +1115,12 @@ public final class Ink {
      * 单点等无法构成轮廓时返回 null（改用圆点表达）。
      */
     public static String svgPathData(float[] pts, int n, int type, int size, int tp) {
+        return svgPathData(pts, n, type, size, 0f, tp);
+    }
+
+    public static String svgPathData(float[] pts, int n, int type, int size, float ow, int tp) {
         if (n < 2 || pts == null) return null;
-        float[][] d = ribbon(pts, n, type, size, tp, null);
+        float[][] d = ribbon(pts, n, type, size, ow, tp, null);
         float[] xs = d[0];
         float[] ys = d[1];
         float[] w = d[2];
@@ -932,22 +1161,47 @@ public final class Ink {
     private static void appendSvgStroke(StringBuilder sb, Stroke s) {
         if (s == null || s.n <= 0 || s.pts == null) return;
         String col = toHex(s.color);
+        boolean pencil = s.type == TYPE_PEN && (s.tp & TP_PENCIL) != 0;
+        String op = pencil ? " fill-opacity=\"0.62\"" : "";
         float[] w = new float[s.n];
-        halfWidths(s.pts, s.n, s.type, s.size, s.tp, w);
+        halfWidths(s.pts, s.n, s.type, s.size, s.w, s.tp, w);
         if (s.n == 1) {
             sb.append("<circle cx=\"").append(svgN(s.pts[0])).append("\" cy=\"").append(svgN(s.pts[1]))
-                    .append("\" r=\"").append(svgN(w[0])).append("\" fill=\"").append(col).append("\"/>\n");
+                    .append("\" r=\"").append(svgN(w[0])).append("\" fill=\"").append(col).append("\"").append(op).append("/>\n");
             return;
         }
-        String d = svgPathData(s.pts, s.n, s.type, s.size, s.tp);
+        String d = svgPathData(s.pts, s.n, s.type, s.size, s.w, s.tp);
         if (d != null) {
-            sb.append("<path d=\"").append(d).append("\" fill=\"").append(col).append("\"/>\n");
+            sb.append("<path d=\"").append(d).append("\" fill=\"").append(col).append("\"").append(op).append("/>\n");
         }
         sb.append("<circle cx=\"").append(svgN(s.pts[0])).append("\" cy=\"").append(svgN(s.pts[1]))
-                .append("\" r=\"").append(svgN(w[0])).append("\" fill=\"").append(col).append("\"/>\n");
+                .append("\" r=\"").append(svgN(w[0])).append("\" fill=\"").append(col).append("\"").append(op).append("/>\n");
         int li = (s.n - 1) * 3;
         sb.append("<circle cx=\"").append(svgN(s.pts[li])).append("\" cy=\"").append(svgN(s.pts[li + 1]))
-                .append("\" r=\"").append(svgN(w[s.n - 1])).append("\" fill=\"").append(col).append("\"/>\n");
+                .append("\" r=\"").append(svgN(w[s.n - 1])).append("\" fill=\"").append(col).append("\"").append(op).append("/>\n");
+    }
+
+    private static String mediaMime(String name) {
+        String n = name == null ? "" : name.toLowerCase(Locale.US);
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".webp")) return "image/webp";
+        if (n.endsWith(".gif")) return "image/gif";
+        return "image/png";
+    }
+
+    /** 图片对象的 SVG 表达：位图以 base64 data URI 内嵌，按图片框平移 + 旋转。 */
+    private static void appendSvgImage(StringBuilder sb, Stroke s) {
+        if (s.pts == null || s.pts.length < 3) return;
+        byte[] data = mediaBytes(s.text);
+        if (data == null || data.length == 0) return;
+        float w = imageWidth(s), h = imageHeight(s);
+        sb.append("<image x=\"").append(svgN(-w * 0.5f)).append("\" y=\"").append(svgN(-h * 0.5f))
+                .append("\" width=\"").append(svgN(w)).append("\" height=\"").append(svgN(h))
+                .append("\" preserveAspectRatio=\"none\" transform=\"translate(").append(svgN(s.pts[0])).append(' ')
+                .append(svgN(s.pts[1])).append(')');
+        if (s.rot != 0f) sb.append(" rotate(").append(svgN((float) Math.toDegrees(s.rot))).append(')');
+        sb.append("\" href=\"data:").append(mediaMime(s.text)).append(";base64,")
+                .append(Base64.encodeToString(data, Base64.NO_WRAP)).append("\"/>\n");
     }
 
     /**
@@ -1057,6 +1311,7 @@ public final class Ink {
         for (Stroke s : strokes) {
             if (s == null || s.hidden) continue;
             if (s.type == TYPE_TEXT) appendSvgText(sb, s);
+            else if (s.type == TYPE_IMAGE) appendSvgImage(sb, s);
             else if (s.type != TYPE_HL) appendSvgStroke(sb, s);
         }
         sb.append("</g>\n");
@@ -1225,7 +1480,7 @@ public final class Ink {
         p.setAlpha(255);
         for (Stroke st : strokes) {
             if (st == null || st.hidden || st.type == TYPE_HL || st.n <= 0) continue;
-            if (st.type != TYPE_PEN && st.type != TYPE_TEXT) continue;
+            if (st.type != TYPE_PEN && st.type != TYPE_TEXT && st.type != TYPE_IMAGE) continue;
             p.setColor(st.color | 0xFF000000);
             drawStroke(c, st, p);
         }
@@ -1240,12 +1495,16 @@ public final class Ink {
             textBox(s, out);
             return;
         }
+        if (s.type == TYPE_IMAGE) {
+            imageBox(s, out);
+            return;
+        }
         float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE;
         float maxx = -Float.MAX_VALUE, maxy = -Float.MAX_VALUE;
         for (int i = 0; i < s.n; i++) {
             float x = s.pts[i * 3];
             float y = s.pts[i * 3 + 1];
-            float hw = widthAt(s.type, s.size, s.pts[i * 3 + 2]) * 0.5f;
+            float hw = widthAt(s.type, s.size, s.w, s.pts[i * 3 + 2]) * 0.5f;
             if (x - hw < minx) minx = x - hw;
             if (x + hw > maxx) maxx = x + hw;
             if (y - hw < miny) miny = y - hw;
@@ -1264,6 +1523,10 @@ public final class Ink {
     public static void pointBBox(Stroke s, float[] out) {
         if (s.type == TYPE_TEXT) {
             textBox(s, out);
+            return;
+        }
+        if (s.type == TYPE_IMAGE) {
+            imageBox(s, out);
             return;
         }
         float minx = Float.MAX_VALUE, miny = Float.MAX_VALUE;
@@ -1359,6 +1622,19 @@ public final class Ink {
     /** 套索命中判定：笔迹中心在圈内，或 ≥60% 的点在圈内。 */
     public static boolean hitLasso(Stroke s, float[] xs, float[] ys, int m) {
         if (s.n <= 0 || m < 3) return false;
+        if (s.type == TYPE_IMAGE && s.pts != null && s.pts.length >= 3) {
+            // 图片：中心或四角任一点落在圈内即命中
+            float hw = imageWidth(s) * 0.5f, hh = imageHeight(s) * 0.5f;
+            float cos = (float) Math.cos(s.rot), sin = (float) Math.sin(s.rot);
+            for (int i = 0; i < 5; i++) {
+                float dx = i == 0 ? 0f : ((i == 1 || i == 4) ? -hw : hw);
+                float dy = i == 0 ? 0f : (i <= 2 ? -hh : hh);
+                float px = s.pts[0] + dx * cos - dy * sin;
+                float py = s.pts[1] + dx * sin + dy * cos;
+                if (pointInPoly(px, py, xs, ys, m)) return true;
+            }
+            return false;
+        }
         float[] b = new float[4];
         pointBBox(s, b);
         float cx = (b[0] + b[2]) * 0.5f;
@@ -1386,6 +1662,13 @@ public final class Ink {
         if (s == null || s.n <= 0 || cn <= 0) return null;
         // 文本对象不做逐字擦除：橡皮碰到整行就整行去掉（可撤销）
         if (s.type == TYPE_TEXT) return textTouched(s, cx, cy, cn, r) ? new ArrayList<Stroke>() : null;
+        // 图片对象：碰到任意一处即整张删除（可撤销）
+        if (s.type == TYPE_IMAGE) {
+            for (int k = 0; k < cn; k++) {
+                if (imageHit(s, cx[k], cy[k], r)) return new ArrayList<Stroke>();
+            }
+            return null;
+        }
         boolean[] kill = new boolean[s.n];
         float r2 = r * r;
         boolean any = false;
@@ -1421,6 +1704,7 @@ public final class Ink {
                 c.color = s.color;
                 c.size = s.size;
                 c.tp = s.tp;
+                c.w = s.w;
                 c.n = len;
                 c.pts = new float[len * 3];
                 System.arraycopy(s.pts, i * 3, c.pts, 0, len * 3);
@@ -1435,10 +1719,16 @@ public final class Ink {
     public static boolean touchCapsule(Stroke s, float[] cx, float[] cy, int cn, float r) {
         if (s == null || s.n <= 0 || cn <= 0) return false;
         if (s.type == TYPE_TEXT) return textTouched(s, cx, cy, cn, r);
+        if (s.type == TYPE_IMAGE) {
+            for (int k = 0; k < cn; k++) {
+                if (imageHit(s, cx[k], cy[k], r)) return true;
+            }
+            return false;
+        }
         for (int i = 0; i < s.n; i++) {
             float x = s.pts[i * 3];
             float y = s.pts[i * 3 + 1];
-            float hw = widthAt(s.type, s.size, s.pts[i * 3 + 2]) * 0.5f;
+            float hw = widthAt(s.type, s.size, s.w, s.pts[i * 3 + 2]) * 0.5f;
             float rr = r + hw * 0.5f;
             float rr2 = rr * rr;
             for (int k = 0; k < cn; k++) {
@@ -1498,9 +1788,10 @@ public final class Ink {
             p.put(Math.round(s.pts[i * 3 + 2] * 1000f));
         }
         o.put("p", p);
-        if (s.type == TYPE_TEXT) o.put("x", s.text == null ? "" : s.text);
+        if (s.type == TYPE_TEXT || s.type == TYPE_IMAGE) o.put("x", s.text == null ? "" : s.text);
         if (s.rot != 0f) o.put("r", Math.round(s.rot * 10000f) / 10000.0);
         if (s.hidden) o.put("h", true);
+        if (s.w > 0.05f) o.put("w", Math.round(s.w * 100f) / 100.0);
         return o;
     }
 
@@ -1508,13 +1799,14 @@ public final class Ink {
         Stroke s = new Stroke();
         s.id = o.optLong("i", newId());
         int tt = o.optInt("t", 0);
-        s.type = tt == 1 ? TYPE_HL : (tt == 2 ? TYPE_TEXT : TYPE_PEN);
+        s.type = tt == 1 ? TYPE_HL : (tt == 2 ? TYPE_TEXT : (tt == 3 ? TYPE_IMAGE : TYPE_PEN));
         s.color = parseColor(o.optString("c", "#1f1e1b"));
         s.size = clampSize(o.optInt("s", 0));
         s.tp = o.optInt("tp", 0);
-        if (s.type == TYPE_TEXT) s.text = o.optString("x", "");
+        if (s.type == TYPE_TEXT || s.type == TYPE_IMAGE) s.text = o.optString("x", "");
         s.rot = (float) o.optDouble("r", 0);
         s.hidden = o.optBoolean("h", false);
+        s.w = (float) o.optDouble("w", 0);
         JSONArray p = o.optJSONArray("p");
         if (p != null) {
             int triples = p.length() / 3;

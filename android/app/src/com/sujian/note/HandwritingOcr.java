@@ -610,6 +610,8 @@ public final class HandwritingOcr {
                                 float conf, boolean low, List<String> fixes) {
         // 拼写检查：英文单词里的形近误认（l/1、O/0 等）与常见错拼在这里纠正后再输出；中文原样不动
         text = SpellFix.correctWithLog(text, fixes);
+        // 物理符号后处理（1.11.0）：m2→m²、10-3→10⁻³、25oC→25°C、5Q→5 Ω、5us→5 μs、3x4→3×4、+-→±、->→→ …
+        text = PhysFix.correct(text, fixes);
         if (out.length() > 0) out.append('\n');
         out.append(text);
         recognized.add(new Line(text, box[0], box[1], box[2], box[3], conf, low));
